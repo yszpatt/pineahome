@@ -837,7 +837,7 @@ class WebAdminServer:
         return {
             "realtime_url": str(body.get("realtime_url") or ai_cfg.get("realtime_url") or "").strip(),
             "api_base": str(body.get("api_base") or ai_cfg.get("api_base") or "").strip(),
-            "model": str(body.get("model") or ai_cfg.get("model") or "minicpm-o5-realtime").strip(),
+            "model": str(body.get("model") or ai_cfg.get("model") or "MiniCPM-o-5.0").strip(),
             "api_key": api_key,
             "auth_mode": str(ai_cfg.get("auth_mode", "") or "").strip(),
             "device_signer": signer,

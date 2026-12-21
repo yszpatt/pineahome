@@ -42,7 +42,7 @@ ai:
   api_base: "https://api.modelbest.cn/v1"
   realtime_url: "wss://api.modelbest.cn/v1/realtime"
   api_key: ""                    # 留空自动使用板载 modelbest_devsig；填个人 Key 切换 Bearer
-  model: "minicpm-o5-realtime"
+  model: "MiniCPM-o-5.0"
   fallback_http_model: "MiniCPM-V-4.7-35B-A3B" # HTTP 回退模型（绝不复用 realtime 模型）；留空则优雅降级
   timeout_s: 12.0
   daily_vlm_budget: 100

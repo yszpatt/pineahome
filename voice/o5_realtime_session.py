@@ -1,4 +1,4 @@
-"""Realtime `minicpm-o5-realtime` WebSocket session and one-shot vision client."""
+"""Realtime `MiniCPM-o-5.0` WebSocket session and one-shot vision client."""
 from __future__ import annotations
 
 import asyncio
@@ -168,7 +168,7 @@ def resolve_o5_ws_target(
         raw_url = "ws://" + raw_url[len("http://") :]
     elif raw_url.startswith("https://"):
         raw_url = "wss://" + raw_url[len("https://") :]
-    model_id = str(model if model is not None else ai.get("model", "minicpm-o5-realtime") or "minicpm-o5-realtime").strip()
+    model_id = str(model if model is not None else ai.get("model", "MiniCPM-o-5.0") or "MiniCPM-o-5.0").strip()
     omni = str(omni_mode if omni_mode is not None else rt.get("omni_mode", "video") or "video").strip()
     pv = normalize_protocol_version(
         protocol_version if protocol_version is not None else rt.get("protocol_version", "5"),

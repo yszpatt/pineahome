@@ -138,7 +138,7 @@ def _o5_cfg(extra: dict | None = None) -> dict:
             "ai": {
                 "protocol": "o5_realtime",
                 "api_key": "sk-test-o5-key",
-                "model": "minicpm-o5-realtime",
+                "model": "MiniCPM-o-5.0",
                 "realtime_url": "wss://api.modelbest.cn/v1/realtime",
                 "timeout_s": 4.0,
                 "daily_vlm_budget": 20,
@@ -163,7 +163,7 @@ class O5ConfigTests(unittest.TestCase):
         cfg = load_config(APP_DIR, picoclaw_dir=None, modelbest_dir=None, include_local=False)
         ai = cfg["ai"]
         self.assertEqual(ai["protocol"], "o5_realtime")
-        self.assertEqual(ai["model"], "minicpm-o5-realtime")
+        self.assertEqual(ai["model"], "MiniCPM-o-5.0")
         self.assertEqual(ai["realtime_url"], "wss://api.modelbest.cn/v1/realtime")
         rt = ai["realtime"]
         self.assertTrue(rt["enabled"])
@@ -290,7 +290,7 @@ class O5VisionClientTests(unittest.TestCase):
         self.assertEqual(vlm.calls_today(), 1)
         self.assertEqual(len(conn.calls), 1)
         url, kwargs = conn.calls[0]
-        self.assertIn("model=minicpm-o5-realtime", url)
+        self.assertIn("model=MiniCPM-o-5.0", url)
         headers = kwargs.get("additional_headers") or kwargs.get("headers") or {}
         self.assertEqual(headers.get("Authorization"), "Bearer sk-test-o5-key")
         init = ws.of_type("session.init")[0]["payload"]
@@ -397,7 +397,7 @@ class O5DiagnosticsTests(unittest.TestCase):
         secret = "sk-probe-secret-999"
         res = probe_o5_realtime(
             realtime_url="wss://api.modelbest.cn/v1/realtime",
-            model="minicpm-o5-realtime",
+            model="MiniCPM-o-5.0",
             api_key=secret,
             timeout_s=2.0,
             connect_fn=conn,
@@ -410,7 +410,7 @@ class O5DiagnosticsTests(unittest.TestCase):
         self.assertEqual(res["session_id"], "sess-test")
         self.assertNotIn(secret, json.dumps(res))
         url, kwargs = conn.calls[0]
-        self.assertIn("model=minicpm-o5-realtime", url)
+        self.assertIn("model=MiniCPM-o-5.0", url)
         self.assertEqual(
             (kwargs.get("additional_headers") or kwargs.get("headers") or {}).get("Authorization"),
             f"Bearer {secret}",
@@ -590,7 +590,7 @@ class O5WebAdminTests(unittest.TestCase):
                 self.assertEqual(st_status, 200)
                 status_json = json.loads(raw_status.decode("utf-8"))
                 self.assertEqual(status_json["ai"]["protocol"], "o5_realtime")
-                self.assertEqual(status_json["ai"]["model"], "minicpm-o5-realtime")
+                self.assertEqual(status_json["ai"]["model"], "MiniCPM-o-5.0")
                 self.assertEqual(
                     status_json["ai"]["realtime_url"],
                     "wss://api.modelbest.cn/v1/realtime",
@@ -640,7 +640,7 @@ class O5WebAdminTests(unittest.TestCase):
                 self.assertEqual(st_js, 200)
                 js_text = js_raw.decode("utf-8")
                 for token in (
-                    "minicpm-o5-realtime",
+                    "MiniCPM-o-5.0",
                     "o5_realtime",
                     "chat_completions",
                     "ai-protocol",

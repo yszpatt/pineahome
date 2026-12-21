@@ -1,4 +1,4 @@
-"""Pure-stdlib codec, event dataclasses, and state machine for `minicpm-o5-realtime`.
+"""Pure-stdlib codec, event dataclasses, and state machine for `MiniCPM-o-5.0`.
 
 Wire protocol (v5, with v4 compatibility):
 - ``session.init``      -> server ``session.created`` (``session_id``)
@@ -28,7 +28,7 @@ import logging
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_MODEL = "minicpm-o5-realtime"
+DEFAULT_MODEL = "MiniCPM-o-5.0"
 DEFAULT_REALTIME_URL = "wss://api.modelbest.cn/v1/realtime"
 DEFAULT_VOICE = "builtin:ref_minicpm_signature_fix.wav"
 INPUT_SAMPLE_RATE = 16000

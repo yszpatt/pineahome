@@ -504,7 +504,7 @@
         <div class="card-head">
           <div>
             <h3>多模态对话与视觉大模型 (o5 Realtime / OpenAI 兼容)</h3>
-            <p class="text-xs muted">默认全切 minicpm-o5-realtime 实时全模态对话；保留 chat_completions 作为局域网/旧接口高级兼容回退</p>
+            <p class="text-xs muted">默认全切 MiniCPM-o-5.0 实时全模态对话；保留 chat_completions 作为局域网/旧接口高级兼容回退</p>
           </div>
           <div class="chip-row">
             <button type="button" class="btn btn-secondary btn-sm" id="ai-test-btn">测试当前模型参数</button>
@@ -549,9 +549,9 @@
           })}
           <div class="field">
             <label for="ai-model">模型名称 (model)</label>
-            <input id="ai-model" type="text" value="${esc(ai.model || "")}" placeholder="minicpm-o5-realtime" />
+            <input id="ai-model" type="text" value="${esc(ai.model || "")}" placeholder="MiniCPM-o-5.0" />
             <div class="chip-row">
-              <button type="button" class="btn btn-ghost btn-sm" data-aimodel="minicpm-o5-realtime" data-aiprotocol="o5_realtime" data-airealtime="wss://api.modelbest.cn/v1/realtime">minicpm-o5-realtime (默认实时)</button>
+              <button type="button" class="btn btn-ghost btn-sm" data-aimodel="MiniCPM-o-5.0" data-aiprotocol="o5_realtime" data-airealtime="wss://api.modelbest.cn/v1/realtime">MiniCPM-o-5.0 (默认实时)</button>
               <button type="button" class="btn btn-ghost btn-sm" data-aimodel="MiniCPM-V-4.7-35B-A3B" data-aiprotocol="chat_completions">MiniCPM-V-4.7-35B-A3B (HTTP)</button>
               <button type="button" class="btn btn-ghost btn-sm" data-aimodel="MiniCPM-o-2.6" data-aiprotocol="chat_completions">MiniCPM-o-2.6 (HTTP)</button>
               <button type="button" class="btn btn-ghost btn-sm" data-aimodel="qwen2.5-vl" data-aiprotocol="chat_completions">qwen2.5-vl (局域网)</button>

@@ -358,7 +358,7 @@ def _is_unauthorized_error(exc: Exception) -> bool:
 
 def probe_o5_realtime(
     realtime_url: str = "",
-    model: str = "minicpm-o5-realtime",
+    model: str = "MiniCPM-o-5.0",
     api_key: str = "",
     auth_mode: str = "",
     device_signer: Any = None,
@@ -380,7 +380,7 @@ def probe_o5_realtime(
     key = str(api_key or "").strip()
     url_in = str(realtime_url or "").strip()
     base_in = str(api_base or "").strip()
-    model_id = str(model or "minicpm-o5-realtime").strip()
+    model_id = str(model or "MiniCPM-o-5.0").strip()
     pv = normalize_protocol_version(protocol_version, "5")
     if pv == "auto":
         pv = "5"

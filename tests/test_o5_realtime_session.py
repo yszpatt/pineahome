@@ -177,7 +177,7 @@ def _make_cfg(**rt_overrides) -> dict:
             "ai": {
                 "protocol": "o5_realtime",
                 "api_key": "sk-test-key",
-                "model": "minicpm-o5-realtime",
+                "model": "MiniCPM-o-5.0",
                 "realtime_url": "wss://api.modelbest.cn/v1/realtime",
                 "realtime": rt,
             },
@@ -205,7 +205,7 @@ class O5RealtimeSessionTests(unittest.TestCase):
         self.assertEqual(ws.types()[0], "session.init")
         self.assertEqual(ws.types()[1], "input.append")
         url, kwargs = conn.calls[0]
-        self.assertIn("model=minicpm-o5-realtime", url)
+        self.assertIn("model=MiniCPM-o-5.0", url)
         headers = kwargs.get("additional_headers") or kwargs.get("headers") or {}
         self.assertEqual(headers.get("Authorization"), "Bearer sk-test-key")
         self.assertNotIn("Signature", headers)

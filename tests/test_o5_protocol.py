@@ -20,6 +20,7 @@ from core.modelbest_auth import (
 from core.o5_protocol import (
     AudioDeltaEvent,
     ClosedEvent,
+    DEFAULT_MODEL,
     DEFAULT_VOICE,
     DoneEvent,
     ErrorEvent,
@@ -71,7 +72,7 @@ class O5HandshakeAuthTests(unittest.TestCase):
             account="acct",
         )
         headers = signer.sign_ws_handshake(
-            "wss://api.modelbest.cn/v1/realtime?model=minicpm-o5-realtime"
+            "wss://api.modelbest.cn/v1/realtime?model=MiniCPM-o-5.0"
         )
         self.assertEqual(headers["Authorization"], "Bearer sk-device-credential")
         self.assertIn("Signature-Input", headers)
@@ -81,9 +82,9 @@ class O5HandshakeAuthTests(unittest.TestCase):
         self.assertEqual(call["method"], "GET")
         self.assertEqual(
             call["url"],
-            "https://api.modelbest.cn/v1/realtime?model=minicpm-o5-realtime",
+            "https://api.modelbest.cn/v1/realtime?model=MiniCPM-o-5.0",
         )
-        self.assertEqual(call["sign_query"], "?model=minicpm-o5-realtime")
+        self.assertEqual(call["sign_query"], "?model=MiniCPM-o-5.0")
         self.assertNotIn("payload", call)
 
     def test_ws_handshake_rejects_bad_scheme_and_maps_ws_http(self) -> None:
@@ -98,7 +99,7 @@ class O5HandshakeAuthTests(unittest.TestCase):
         fake = _FakeDevSig()
         signer = ModelBestDeviceSigner("sk-device", "dk", fake)
         headers = build_realtime_headers(
-            "wss://api.modelbest.cn/v1/realtime?model=minicpm-o5-realtime",
+            "wss://api.modelbest.cn/v1/realtime?model=MiniCPM-o-5.0",
             api_key="sk-user-personal-key",
             device_signer=signer,
         )
@@ -110,7 +111,7 @@ class O5HandshakeAuthTests(unittest.TestCase):
         fake = _FakeDevSig()
         signer = ModelBestDeviceSigner("sk-device", "dk", fake)
         headers = build_realtime_headers(
-            "wss://api.modelbest.cn/v1/realtime?model=minicpm-o5-realtime",
+            "wss://api.modelbest.cn/v1/realtime?model=MiniCPM-o-5.0",
             api_key="",
             device_signer=signer,
         )
@@ -120,16 +121,21 @@ class O5HandshakeAuthTests(unittest.TestCase):
     def test_build_realtime_ws_url_sets_model_and_preserves_query(self) -> None:
         url = build_realtime_ws_url(
             "wss://api.modelbest.cn/v1/realtime?foo=bar",
-            model="minicpm-o5-realtime",
+            model="MiniCPM-o-5.0",
         )
-        self.assertIn("model=minicpm-o5-realtime", url)
+        self.assertIn("model=MiniCPM-o-5.0", url)
         self.assertIn("foo=bar", url)
         url2 = build_realtime_ws_url(
             "wss://api.modelbest.cn/v1/realtime?model=old-model",
-            model="minicpm-o5-realtime",
+            model="MiniCPM-o-5.0",
         )
         self.assertEqual(url2.count("model="), 1)
-        self.assertIn("model=minicpm-o5-realtime", url2)
+        self.assertIn("model=MiniCPM-o-5.0", url2)
+        self.assertEqual(DEFAULT_MODEL, "MiniCPM-o-5.0")
+        self.assertEqual(
+            build_realtime_ws_url("wss://api.modelbest.cn/v1/realtime"),
+            "wss://api.modelbest.cn/v1/realtime?model=MiniCPM-o-5.0",
+        )
         with self.assertRaises(ValueError):
             build_realtime_ws_url("http://api.modelbest.cn/v1/realtime", model="m")
 

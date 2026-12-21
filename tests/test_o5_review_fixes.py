@@ -143,7 +143,7 @@ def _base_cfg(extra: dict | None = None) -> dict:
             "ai": {
                 "protocol": "o5_realtime",
                 "api_key": "sk-regression-key",
-                "model": "minicpm-o5-realtime",
+                "model": "MiniCPM-o-5.0",
                 "realtime_url": "wss://api.modelbest.cn/v1/realtime",
                 "timeout_s": 3.0,
                 "daily_vlm_budget": 20,
@@ -207,8 +207,8 @@ class ModeAndAuthRegressionTests(unittest.TestCase):
         signer = ModelBestDeviceSigner("sk-dev", "dk", fake)
         signer.sign_ws_handshake("wss://api.modelbest.cn/v1/realtime")
         self.assertEqual(fake.calls[-1]["sign_query"], "")
-        signer.sign_ws_handshake("wss://api.modelbest.cn/v1/realtime?model=minicpm-o5-realtime")
-        self.assertEqual(fake.calls[-1]["sign_query"], "?model=minicpm-o5-realtime")
+        signer.sign_ws_handshake("wss://api.modelbest.cn/v1/realtime?model=MiniCPM-o-5.0")
+        self.assertEqual(fake.calls[-1]["sign_query"], "?model=MiniCPM-o-5.0")
 
     def test_open_o5_ws_does_not_swallow_internal_typeerror(self) -> None:
         calls = {"n": 0}
@@ -253,7 +253,7 @@ class VisionAskRoutingRegressionTests(unittest.TestCase):
                     "ai": {
                         "protocol": "o5_realtime",
                         "api_key": "sk-local-o5",
-                        "model": "minicpm-o5-realtime",
+                        "model": "MiniCPM-o-5.0",
                         "realtime_url": "wss://api.modelbest.cn/v1/realtime",
                         "timeout_s": 3.0,
                         "realtime": {"enabled": True, "enable_video": True},
@@ -293,7 +293,7 @@ class VisionAskRoutingRegressionTests(unittest.TestCase):
                 ctrl.agent.session.post.assert_not_called()
                 self.assertEqual(len(conn.calls), 1)
                 url, _kwargs = conn.calls[0]
-                self.assertIn("model=minicpm-o5-realtime", url)
+                self.assertIn("model=MiniCPM-o-5.0", url)
                 init = ws.of_type("session.init")[0]["payload"]
                 self.assertEqual(init["mode"], "full_duplex")
                 self.assertFalse(init["config"]["generate_audio"])
@@ -353,7 +353,7 @@ class VisionAskRoutingRegressionTests(unittest.TestCase):
         self.assertEqual(res.reply, "HTTP 回退回复")
         payload = http_sess.post.call_args[1]["json"]
         self.assertEqual(payload["model"], "MiniCPM-V-4.7-35B-A3B")
-        self.assertNotEqual(payload["model"], "minicpm-o5-realtime")
+        self.assertNotEqual(payload["model"], "MiniCPM-o-5.0")
 
         # Empty fallback_http_model degrades gracefully without any HTTP call.
         cfg_no_fb = _base_cfg(
@@ -387,6 +387,36 @@ class VisionAskRoutingRegressionTests(unittest.TestCase):
         self.assertFalse(res3.handled)
         self.assertEqual(res3.mode, "error")
         http_sess3.post.assert_not_called()
+
+    def test_safe_http_model_blocks_o5_realtime_ids(self) -> None:
+        for model_id in (
+            "MiniCPM-o-5.0",
+            "minicpm-o-5.0",
+            "minicpm-o5-realtime",
+            "MINICPM-O5-REALTIME",
+            "MiniCPM-o-4.5-Realtime",
+        ):
+            with self.subTest(model_id=model_id):
+                cfg = _base_cfg(
+                    {"ai": {"protocol": "chat_completions", "model": model_id}}
+                )
+                agent = VoiceIntentAgent(
+                    cfg, MagicMock(), StateStore(cfg), session=MagicMock()
+                )
+                self.assertEqual(agent._safe_http_model(), "")
+
+        cfg_ok = _base_cfg(
+            {
+                "ai": {
+                    "protocol": "chat_completions",
+                    "model": "MiniCPM-V-4.7-35B-A3B",
+                }
+            }
+        )
+        agent_ok = VoiceIntentAgent(
+            cfg_ok, MagicMock(), StateStore(cfg_ok), session=MagicMock()
+        )
+        self.assertEqual(agent_ok._safe_http_model(), "MiniCPM-V-4.7-35B-A3B")
 
 
 class DuplexAudioRegressionTests(unittest.TestCase):

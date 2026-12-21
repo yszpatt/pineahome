@@ -41,7 +41,7 @@ PHASE1_DEFAULTS: dict[str, Any] = {
     "ai": {
         "protocol": "o5_realtime",
         "realtime_url": "wss://api.modelbest.cn/v1/realtime",
-        "model": "minicpm-o5-realtime",
+        "model": "MiniCPM-o-5.0",
         "fallback_http_model": "MiniCPM-V-4.7-35B-A3B",
         "budget_reserve_pct": 20,
         "capabilities": {
@@ -728,7 +728,7 @@ def _apply_picoclaw_fallback(cfg: dict[str, Any], picoclaw_dir: Path | None) -> 
             if protocol != "o5_realtime":
                 ai_cfg["model"] = str(chosen.get("model") or ai_cfg.get("model") or "MiniCPM-V-4.7-35B-A3B").strip()
             elif not str(ai_cfg.get("model") or "").strip():
-                ai_cfg["model"] = "minicpm-o5-realtime"
+                ai_cfg["model"] = "MiniCPM-o-5.0"
             ai_cfg["api_key"] = chosen_key
             ai_cfg["auth_mode"] = "bearer"
 
