@@ -59,6 +59,7 @@ from vision.vlm_client import VLMClient
 from voice.asr_client import SenseVoiceASRClient
 from voice.audio_mgr import AudioManager
 from voice.intent_agent import VoiceIntentAgent
+from voice.o5_realtime_session import O5RealtimeSession
 from voice.offline_asr import WakeWordListener
 from voice.tts_router import TTSRouter
 
@@ -256,6 +257,9 @@ class PineaHomeController:
         self._voice_lock = threading.Lock()
         self._voice_running = False
         self._voice_cancel = threading.Event()
+        self._realtime_lock = threading.Lock()
+        self._realtime_session: Any = None
+        self.realtime_state = "idle"
         self._exit_requested = False
 
         self.standby_timeout_s = float(cfg.get("device", {}).get("standby_timeout_s", 120))
@@ -402,7 +406,14 @@ class PineaHomeController:
         enabled = bool(event.payload.get("enabled"))
         self.state_led.set_mode("off" if enabled else "activity")
         self.store.set_led_mode("off" if enabled else "activity")
+        with self._realtime_lock:
+            active_sess = self._realtime_session
         if enabled:
+            if active_sess is not None:
+                try:
+                    active_sess.stop("privacy")
+                except Exception:
+                    pass
             self.wake_listener.pause()
         else:
             self.wake_listener.resume()
@@ -430,12 +441,140 @@ class PineaHomeController:
 
         self.store.set_screen_awake(True)
         self.last_interaction_ts = pytime.monotonic()
-        self.store.update_voice(open=True, phase="listening", mic_db=-60.0, transcript="", reply="", error="")
+        mode = "realtime" if self._realtime_enabled() else "legacy"
+        self.store.update_voice(
+            open=True,
+            phase="listening",
+            mode=mode,
+            degraded=False,
+            mic_db=-60.0,
+            transcript="",
+            reply="",
+            error="",
+        )
         threading.Thread(target=self._run_voice_flow, name="pinea-voice", daemon=True).start()
+
+    def _realtime_enabled(self) -> bool:
+        ai_cfg = self.cfg.get("ai", {})
+        if not isinstance(ai_cfg, dict):
+            return False
+        protocol = str(ai_cfg.get("protocol", "o5_realtime") or "o5_realtime").strip().lower()
+        if protocol != "o5_realtime":
+            return False
+        rt_cfg = ai_cfg.get("realtime")
+        if not isinstance(rt_cfg, dict):
+            return True
+        return bool(rt_cfg.get("enabled", True))
+
+    def _create_realtime_session(self) -> Any:
+        return O5RealtimeSession(
+            self.cfg,
+            store=self.store,
+            tools=self.tools,
+            vision_pipeline=self.vision,
+            wake_listener=self.wake_listener,
+            vlm_client=self.vlm,
+            manage_wake=False,
+            on_state=self._on_realtime_state,
+        )
+
+    def _on_realtime_state(self, state: str) -> None:
+        self.realtime_state = str(state or "idle")
+
+    def get_realtime_state(self) -> str:
+        with self._realtime_lock:
+            sess = self._realtime_session
+        if sess is not None:
+            try:
+                return str(getattr(sess, "state", self.realtime_state) or self.realtime_state)
+            except Exception:
+                pass
+        return self.realtime_state
+
+    def _run_o5_realtime_branch(self) -> str:
+        """Run o5 realtime session; return 'fallback' when legacy voice should take over."""
+        rt_cfg = self.cfg.get("ai", {}).get("realtime", {})
+        if not isinstance(rt_cfg, dict):
+            rt_cfg = {}
+        fallback = bool(rt_cfg.get("fallback_to_legacy_voice", True))
+        self.realtime_state = "connecting"
+        self.store.update_voice(mode="realtime", phase="connecting", error="", reply="")
+        session: Any = None
+        try:
+            session = self._create_realtime_session()
+            with self._realtime_lock:
+                self._realtime_session = session
+            if self._voice_cancel.is_set():
+                return "cancelled"
+            session.start()
+            while True:
+                running = bool(getattr(session, "is_running", False))
+                if not running:
+                    break
+                if self._voice_cancel.is_set():
+                    try:
+                        session.stop("user_stop")
+                    except Exception:
+                        pass
+                    break
+                session.join(timeout=0.05)
+            session.join(timeout=1.0)
+            outcome = str(getattr(session, "outcome", "") or "")
+            was_ready = bool(getattr(session, "was_ready", False))
+            if not outcome:
+                outcome = "completed" if was_ready else "failed"
+            if outcome == "failed":
+                err = str(getattr(session, "last_error", "") or "实时对话连接失败")
+                logger.info("o5 realtime unavailable (%s); fallback_to_legacy=%s", err, fallback)
+                if fallback:
+                    self.store.update_voice(
+                        phase="listening",
+                        mode="legacy",
+                        degraded=True,
+                        error="",
+                        reply="实时对话暂不可用，已切换本地语音",
+                        status="degraded",
+                    )
+                    return "fallback"
+                self.realtime_state = "idle"
+                self.store.update_voice(phase="error", error=err)
+                return "failed"
+            if outcome in ("privacy", "cancelled"):
+                self.store.update_voice(open=False, phase="idle", error="")
+                return outcome
+            self.store.update_voice(open=False, phase="idle", mic_db=-60.0)
+            return outcome
+        except Exception as exc:
+            logger.warning("o5 realtime session error: %s", exc)
+            if fallback:
+                self.store.update_voice(
+                    phase="listening",
+                    mode="legacy",
+                    degraded=True,
+                    error="",
+                    reply="实时对话异常，已切换本地语音",
+                    status="degraded",
+                )
+                return "fallback"
+            self.store.update_voice(phase="error", error=f"实时对话失败: {exc}")
+            return "failed"
+        finally:
+            with self._realtime_lock:
+                self._realtime_session = None
+            self.realtime_state = "idle"
 
     def _run_voice_flow(self) -> None:
         try:
             self.wake_listener.pause(wait_timeout_s=2.5)
+            if self._realtime_enabled():
+                branch = self._run_o5_realtime_branch()
+                if branch != "fallback":
+                    return
+                self.store.update_voice(
+                    phase="listening", mode="legacy", degraded=True, error="",
+                    transcript="", reply="实时对话不可用，已切换本地语音",
+                )
+            self.store.update_voice(mode="legacy", phase="listening", error="")
             self.audio.play_tone("start")
             pytime.sleep(0.06)
             pcm = self.audio.record_utterance(
@@ -502,6 +641,13 @@ class PineaHomeController:
             return
         if action == "close_voice":
             self._voice_cancel.set()
+            with self._realtime_lock:
+                sess = self._realtime_session
+            if sess is not None:
+                try:
+                    sess.stop("user_stop")
+                except Exception:
+                    pass
             self.store.update_voice(open=False, phase="idle")
             return
         if action == "dismiss_toast":

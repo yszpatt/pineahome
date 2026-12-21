@@ -191,18 +191,25 @@ class VLMClient:
         cfg: dict[str, Any],
         session: requests.Session | None = None,
         device_signer: Any = None,
+        *,
+        realtime_connect_fn: Any = None,
+        privacy_check: Any = None,
     ) -> None:
-        ai_cfg = cfg.get("ai", {})
+        ai_cfg = cfg.get("ai", {}) if isinstance(cfg, dict) else {}
         self._cfg_lock = threading.Lock()
         self._cfg: dict[str, Any] = deepcopy(cfg) if isinstance(cfg, dict) else {}
         self.api_base = str(ai_cfg.get("api_base", "")).strip().rstrip("/")
+        self.realtime_url = str(ai_cfg.get("realtime_url", "")).strip()
+        self.protocol = str(ai_cfg.get("protocol", "o5_realtime") or "o5_realtime").strip().lower()
         self.api_key = str(ai_cfg.get("api_key", "")).strip()
         self.auth_mode = str(ai_cfg.get("auth_mode", "")).strip()
-        self.model = str(ai_cfg.get("model", "MiniCPM-V-4.7-35B-A3B")).strip()
+        self.model = str(ai_cfg.get("model", "minicpm-o5-realtime")).strip()
         self.timeout_s = max(2.0, float(ai_cfg.get("timeout_s", 12.0)))
         self.daily_budget = max(0, int(ai_cfg.get("daily_vlm_budget", 100)))
         self.budget_reserve_pct = max(0, min(90, int(ai_cfg.get("budget_reserve_pct", 20) or 0)))
         self.capabilities = _load_capabilities(ai_cfg)
+        self.realtime_connect_fn = realtime_connect_fn
+        self.privacy_check = privacy_check
 
         self.device_signer = device_signer
         if self.device_signer is None and not self.api_key and self.auth_mode == "modelbest_devsig":
@@ -220,9 +227,11 @@ class VLMClient:
             self._cfg = deepcopy(cfg) if isinstance(cfg, dict) else {}
             ai_cfg = cfg.get("ai", {}) if isinstance(cfg, dict) else {}
             self.api_base = str(ai_cfg.get("api_base", "")).strip().rstrip("/")
+            self.realtime_url = str(ai_cfg.get("realtime_url", "")).strip()
+            self.protocol = str(ai_cfg.get("protocol", "o5_realtime") or "o5_realtime").strip().lower()
             self.api_key = str(ai_cfg.get("api_key", "")).strip()
             self.auth_mode = str(ai_cfg.get("auth_mode", "")).strip()
-            self.model = str(ai_cfg.get("model", "MiniCPM-V-4.7-35B-A3B")).strip()
+            self.model = str(ai_cfg.get("model", "minicpm-o5-realtime")).strip()
             self.timeout_s = max(2.0, float(ai_cfg.get("timeout_s", 12.0)))
             self.daily_budget = max(0, int(ai_cfg.get("daily_vlm_budget", 100)))
             self.budget_reserve_pct = max(0, min(90, int(ai_cfg.get("budget_reserve_pct", 20) or 0)))
@@ -238,7 +247,10 @@ class VLMClient:
 
     @property
     def configured(self) -> bool:
-        return bool(self.api_base and (self.api_key or self.device_signer is not None))
+        endpoint = self.realtime_url or self.api_base if self.protocol == "o5_realtime" else self.api_base
+        if self.protocol == "o5_realtime" and not endpoint:
+            endpoint = self.api_base
+        return bool(endpoint and (self.api_key or self.device_signer is not None))
 
     def calls_today(self) -> int:
         with self._lock:
@@ -296,8 +308,11 @@ class VLMClient:
         with self._cfg_lock:
             cfg_snapshot = self._cfg
             api_base = self.api_base
+            protocol = self.protocol
+            realtime_url = self.realtime_url
+        policy_url = realtime_url or api_base if protocol == "o5_realtime" else api_base
         allowed, policy_reason = is_cloud_upload_allowed(
-            api_base, cfg_snapshot, arming_mode, task_type
+            policy_url, cfg_snapshot, arming_mode, task_type
         )
         if not allowed:
             self.last_degraded = True
@@ -342,6 +357,16 @@ class VLMClient:
             )
 
         ctx_text = f"\n当前家居状态上下文: {json.dumps(context, ensure_ascii=False)}" if context else ""
+        if protocol == "o5_realtime":
+            return self._analyze_scene_o5(
+                cfg_snapshot=cfg_snapshot,
+                clean_frames=clean_frames,
+                prompt=prompt,
+                ctx_text=ctx_text,
+                context=context,
+                fallback_speech=fallback_speech,
+            )
+
         content: list[dict[str, Any]] = [{"type": "text", "text": f"{prompt}{ctx_text}"}]
         for _tag, jpeg_bytes in clean_frames:
             b64_img = base64.b64encode(jpeg_bytes).decode("ascii")
@@ -405,6 +430,82 @@ class VLMClient:
                 reason=str(exc),
             )
 
+    def _analyze_scene_o5(
+        self,
+        *,
+        cfg_snapshot: dict[str, Any],
+        clean_frames: list[tuple[str, bytes]],
+        prompt: str,
+        ctx_text: str,
+        context: dict[str, Any] | None,
+        fallback_speech: str,
+    ) -> VLMDecision:
+        """Run a short generate_audio=false o5 realtime session for L2 JSON verification."""
+        if self.privacy_check is not None:
+            try:
+                if bool(self.privacy_check()):
+                    self.last_degraded = True
+                    return VLMDecision(
+                        confirmed=False,
+                        summary="隐私模式已开启，禁止上传画面",
+                        speech=fallback_speech,
+                        degraded=True,
+                        reason="privacy_mode",
+                    )
+            except Exception:
+                self.last_degraded = True
+                return VLMDecision(
+                    confirmed=False,
+                    summary="隐私状态检查失败，已禁止上传画面",
+                    speech=fallback_speech,
+                    degraded=True,
+                    reason="privacy_check_failed",
+                )
+        from voice.o5_realtime_session import O5OneShotVisionClient
+
+        ai_cfg = cfg_snapshot.get("ai", {}) if isinstance(cfg_snapshot, dict) else {}
+        rt = ai_cfg.get("realtime") if isinstance(ai_cfg, dict) else {}
+        pv = str((rt or {}).get("protocol_version", "5") or "5")
+        client = O5OneShotVisionClient(
+            cfg_snapshot,
+            device_signer=self.device_signer,
+            connect_fn=self.realtime_connect_fn,
+            privacy_guard=self.privacy_check,
+            model=self.model,
+            realtime_url=self.realtime_url or None,
+            api_key=self.api_key,
+            auth_mode=self.auth_mode,
+            protocol_version=pv,
+        )
+        frames = [jpeg for _tag, jpeg in clean_frames]
+        try:
+            res = client.run(
+                f"{prompt}{ctx_text}",
+                frames,
+                context=context,
+                timeout_s=self.timeout_s,
+            )
+            msg_text = str(res.get("text", "") or "")
+            parsed = _parse_json_payload(msg_text)
+            self.last_degraded = False
+            return VLMDecision(
+                confirmed=bool(parsed.get("confirmed", False)),
+                summary=str(parsed.get("summary") or msg_text[:120] or "已完成画面复核"),
+                speech=str(parsed.get("speech") or fallback_speech),
+                actions=list(parsed.get("actions") or []),
+                degraded=False,
+            )
+        except Exception as exc:
+            logger.warning("o5 Vision verification failed (%s); degrading cleanly", exc)
+            self.last_degraded = True
+            return VLMDecision(
+                confirmed=False,
+                summary="云端 VLM 复核超时或不可达（已降级）",
+                speech=fallback_speech,
+                degraded=True,
+                reason=str(exc),
+            )
+
     def verify_frame(
         self,
         jpeg_bytes: bytes | None,
@@ -427,3 +528,11 @@ class VLMClient:
             arming_mode=arming_mode,
             fallback_speech=fallback_speech,
         )
+
+
+def __getattr__(name: str) -> Any:
+    if name == "O5OneShotVisionClient":
+        from voice.o5_realtime_session import O5OneShotVisionClient
+
+        return O5OneShotVisionClient
+    raise AttributeError(name)
