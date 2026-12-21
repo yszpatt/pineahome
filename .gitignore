@@ -1,0 +1,56 @@
+# 本地敏感配置与凭据
+config.local.yaml
+.config.local.*.tmp
+.env
+.env.*
+*.pem
+*.key
+*secret*
+*token*
+
+# Python 与构建缓存
+__pycache__/
+*.py[cod]
+*.pyc
+*$py.class
+.pytest_cache/
+.coverage
+htmlcov/
+.venv/
+venv/
+*.egg-info/
+dist/
+build/
+
+# 运行期监控数据与媒体
+data/
+snapshots/
+recordings/
+*.db
+*.sqlite
+*.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
+*.log
+*.wav
+*.mp4
+*.avi
+
+# 端侧模型权重
+*.mud
+*.axmodel
+*.onnx
+*.gguf
+*.bin
+*.pt
+*.safetensors
+
+# 临时文件与编辑器
+tmp/
+ui_preview*/
+*.orig
+.DS_Store
+.vscode/
+.idea/
+.orca/
+.workbuddy/

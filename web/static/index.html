@@ -1,0 +1,110 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>PineaHome 设备配置后台</title>
+  <link rel="stylesheet" href="/static/style.css" />
+</head>
+<body>
+  <div id="auth-gate" class="modal-backdrop hidden">
+    <div class="modal-card auth-card">
+      <h2>PineaHome 后台访问验证</h2>
+      <p class="muted">设备已启用访问口令保护，请输入 `web.auth_token` 口令继续。</p>
+      <form id="auth-form" class="stack-sm">
+        <input id="auth-input" type="password" autocomplete="current-password" placeholder="请输入后台访问口令" required />
+        <div id="auth-error" class="form-err hidden"></div>
+        <button type="submit" class="btn btn-primary">解锁后台</button>
+      </form>
+    </div>
+  </div>
+
+  <div id="entity-modal" class="modal-backdrop hidden">
+    <div class="modal-card picker-card">
+      <div class="modal-head">
+        <div>
+          <h3 id="picker-title">选择 Home Assistant 实体</h3>
+          <p class="muted text-xs" id="picker-subtitle">从已缓存的 HA 实体列表筛选并点击选用</p>
+        </div>
+        <button type="button" id="picker-close" class="btn btn-ghost btn-sm">关闭</button>
+      </div>
+      <div class="picker-filters">
+        <select id="picker-domain">
+          <option value="">全部域 (All)</option>
+          <option value="light">light (照明)</option>
+          <option value="switch">switch (开关/插座)</option>
+          <option value="climate">climate (空调)</option>
+          <option value="cover">cover (窗帘)</option>
+          <option value="lock">lock (门锁)</option>
+          <option value="sensor">sensor (传感器)</option>
+          <option value="binary_sensor">binary_sensor (二元传感器)</option>
+          <option value="media_player">media_player (音箱/媒体)</option>
+          <option value="scene">scene (场景)</option>
+          <option value="fan">fan (风扇)</option>
+          <option value="automation">automation (自动化)</option>
+        </select>
+        <input id="picker-search" type="search" placeholder="搜索实体 ID 或中文名称..." />
+        <button type="button" id="picker-refresh" class="btn btn-secondary btn-sm">从 HA 刷新</button>
+      </div>
+      <div id="picker-status" class="text-xs muted"></div>
+      <div id="picker-list" class="picker-list"></div>
+    </div>
+  </div>
+
+  <div class="app-shell">
+    <aside class="sidebar">
+      <div class="brand">
+        <div class="brand-badge">P</div>
+        <div>
+          <div class="brand-title">PineaHome</div>
+          <div class="brand-sub" id="brand-sub">松果智能中控后台</div>
+        </div>
+      </div>
+      <nav id="nav-list" class="nav-list" aria-label="配置分区">
+        <button type="button" class="nav-item active" data-tab="overview">运行总览</button>
+        <button type="button" class="nav-item" data-tab="ai">对话与视觉模型</button>
+        <button type="button" class="nav-item" data-tab="voice">语音与唤醒服务</button>
+        <button type="button" class="nav-item" data-tab="ha">HA 与供电保护</button>
+        <button type="button" class="nav-item" data-tab="rooms">房间、设备与场景</button>
+        <button type="button" class="nav-item" data-tab="vision">空间守护与规则</button>
+        <button type="button" class="nav-item" data-tab="system">设备与后台安全</button>
+      </nav>
+      <div class="sidebar-foot">
+        <div class="chip-row" id="sidebar-chips">
+          <span class="pill pill-muted" id="chip-ha">HA: --</span>
+          <span class="pill pill-muted" id="chip-wake">唤醒: --</span>
+        </div>
+        <div class="text-xs muted" id="sidebar-meta">端口 -- · 低开销内置服务</div>
+      </div>
+    </aside>
+
+    <div class="workspace">
+      <header class="topbar">
+        <div>
+          <h1 id="page-title" class="page-title">运行总览</h1>
+          <div id="page-desc" class="muted text-xs">实时监控 MaixCAM2 运行状态与各服务健康度</div>
+        </div>
+        <div class="topbar-actions">
+          <span id="dirty-badge" class="pill pill-amber hidden">有未保存修改</span>
+          <button type="button" id="btn-discard" class="btn btn-ghost btn-sm hidden">放弃修改</button>
+          <button type="button" id="btn-save" class="btn btn-primary">保存并热生效</button>
+        </div>
+      </header>
+
+      <div id="toast-bar" class="toast-bar hidden"></div>
+
+      <main class="content">
+        <section id="tab-overview" class="tab-panel active"></section>
+        <section id="tab-ai" class="tab-panel"></section>
+        <section id="tab-voice" class="tab-panel"></section>
+        <section id="tab-ha" class="tab-panel"></section>
+        <section id="tab-rooms" class="tab-panel"></section>
+        <section id="tab-vision" class="tab-panel"></section>
+        <section id="tab-system" class="tab-panel"></section>
+      </main>
+    </div>
+  </div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

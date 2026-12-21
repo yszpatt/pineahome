@@ -1,0 +1,401 @@
+"""Tests for embedded WebAdminServer, config persistence, secret masking, and hot-reload."""
+from __future__ import annotations
+
+import gzip
+import json
+from pathlib import Path
+import stat
+import sys
+import tempfile
+import threading
+import unittest
+from urllib.error import HTTPError
+from urllib.request import Request, urlopen
+
+import yaml
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from config import APP_DIR, SECRET_MASK_SENTINEL, load_config, save_local_config
+from main import PineaHomeController
+from web.server import WebAdminServer
+
+
+class _FakeResp:
+    def __init__(self, payload: dict, status_code: int = 200) -> None:
+        self._payload = payload
+        self.status_code = status_code
+
+    def raise_for_status(self) -> None:
+        if self.status_code >= 400:
+            raise RuntimeError(f"HTTP {self.status_code}")
+
+    def json(self) -> dict:
+        return self._payload
+
+
+class _FakeDiagSession:
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, str]] = []
+
+    def get(self, url: str, headers=None, timeout=None) -> _FakeResp:
+        self.calls.append(("GET", url))
+        if url.endswith("/api/config"):
+            return _FakeResp({"location_name": "我的家", "version": "2026.1.2"})
+        return _FakeResp({"message": "API running."})
+
+    def post(self, url: str, headers=None, files=None, data=None, json=None, timeout=None, allow_redirects=None) -> _FakeResp:
+        self.calls.append(("POST", url))
+        if "/audio/transcriptions" in url:
+            return _FakeResp({"text": ""})
+        if "/chat/completions" in url:
+            return _FakeResp({"choices": [{"message": {"content": "OK"}}]})
+        return _FakeResp({})
+
+
+def _http_call(
+    url: str,
+    method: str = "GET",
+    body: dict | None = None,
+    headers: dict[str, str] | None = None,
+) -> tuple[int, dict[str, str], bytes]:
+    raw_body = json.dumps(body).encode("utf-8") if body is not None else None
+    req = Request(url, data=raw_body, method=method)
+    if raw_body is not None:
+        req.add_header("Content-Type", "application/json")
+    for k, v in (headers or {}).items():
+        req.add_header(k, v)
+    try:
+        with urlopen(req, timeout=5) as resp:
+            return resp.status, {k.lower(): v for k, v in resp.headers.items()}, resp.read()
+    except HTTPError as err:
+        try:
+            return err.code, {k.lower(): v for k, v in err.headers.items()}, err.read()
+        finally:
+            err.close()
+
+
+class WebAdminTests(unittest.TestCase):
+    def _make_temp_cfg_dir(self, tmp: str, local_override: dict | None = None) -> Path:
+        root = Path(tmp)
+        base_text = (APP_DIR / "config.yaml").read_text(encoding="utf-8")
+        (root / "config.yaml").write_text(base_text, encoding="utf-8")
+        if local_override is not None:
+            local_path = root / "config.local.yaml"
+            local_path.write_text(yaml.safe_dump(local_override, allow_unicode=True), encoding="utf-8")
+            local_path.chmod(0o600)
+        return root
+
+    def test_save_local_config_preserves_secrets_atomic_chmod_and_keeps_base_clean(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self._make_temp_cfg_dir(
+                tmp,
+                {
+                    "home_assistant": {
+                        "token": "ha-secret-token-999",
+                        "protected_entities": ["*cuco_cn_845634950_v3*"],
+                    },
+                    "ai": {
+                        "api_base": "https://api.modelbest.cn/v1",
+                        "api_key": "ai-secret-key-888",
+                    },
+                },
+            )
+            base_before = (root / "config.yaml").read_text(encoding="utf-8")
+
+            cur = load_config(root, picoclaw_dir=None, modelbest_dir=None)
+            cur["device"]["standby_timeout_s"] = 45
+            cur["home_assistant"]["token"] = ""
+            cur["ai"]["api_key"] = SECRET_MASK_SENTINEL
+
+            eff, _warnings = save_local_config(root, cur, picoclaw_dir=None, modelbest_dir=None)
+            self.assertEqual(eff["device"]["standby_timeout_s"], 45)
+            self.assertEqual(eff["home_assistant"]["token"], "ha-secret-token-999")
+            self.assertEqual(eff["ai"]["api_key"], "ai-secret-key-888")
+            self.assertEqual(eff["home_assistant"]["protected_entities"], ["*cuco_cn_845634950_v3*"])
+
+            local_path = root / "config.local.yaml"
+            self.assertEqual(stat.S_IMODE(local_path.stat().st_mode), 0o600)
+            self.assertEqual((root / "config.yaml").read_text(encoding="utf-8"), base_before)
+
+            eff2, _ = save_local_config(
+                root,
+                eff,
+                clear_secrets=["ai.api_key"],
+                picoclaw_dir=None,
+                modelbest_dir=None,
+            )
+            self.assertEqual(eff2["ai"]["api_key"], "")
+            self.assertEqual(eff2["home_assistant"]["token"], "ha-secret-token-999")
+
+            bad = dict(eff2)
+            bad["watchdog"] = dict(eff2["watchdog"], temp_recover_c=85.0, temp_throttle_c=75.0)
+            local_before = local_path.read_text(encoding="utf-8")
+            with self.assertRaises(ValueError):
+                save_local_config(root, bad, picoclaw_dir=None, modelbest_dir=None)
+            self.assertEqual(local_path.read_text(encoding="utf-8"), local_before)
+
+    def test_http_api_status_config_masking_and_hot_reload(self) -> None:
+        ha_secret = "eyJ_TEST_HA_SECRET_TOKEN_12345"
+        ai_secret = "sk-TEST-AI-SECRET-KEY-67890"
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self._make_temp_cfg_dir(
+                tmp,
+                {
+                    "home_assistant": {
+                        "token": ha_secret,
+                        "protected_entities": ["*cuco_cn_845634950_v3*"],
+                    },
+                    "ai": {
+                        "api_base": "https://api.modelbest.cn/v1",
+                        "api_key": ai_secret,
+                    },
+                    "voice": {"asr_mode": "lan"},
+                },
+            )
+            cfg = load_config(root, picoclaw_dir=None, modelbest_dir=None)
+            ctrl = PineaHomeController(cfg, base_dir=root)
+            ctrl.store.set_ha_connection(True, "ws", "")
+            ctrl.store.replace_entities(
+                [
+                    {
+                        "entity_id": "light.living_room_main",
+                        "state": "on",
+                        "attributes": {"friendly_name": "沙发灯"},
+                    },
+                    {
+                        "entity_id": "switch.cuco_cn_845634950_v3",
+                        "state": "on",
+                        "attributes": {"friendly_name": "U300 总电源"},
+                    },
+                    {
+                        "entity_id": "sensor.cuco_cn_845634950_v3_power",
+                        "state": "42.5",
+                        "attributes": {"friendly_name": "U300 功率", "unit_of_measurement": "W"},
+                    },
+                ]
+            )
+
+            srv = WebAdminServer(
+                ctrl,
+                base_dir=root,
+                host="127.0.0.1",
+                port=0,
+                picoclaw_dir=None,
+                modelbest_dir=None,
+                diag_session=_FakeDiagSession(),
+            )
+            port = srv.start()
+            base = f"http://127.0.0.1:{port}"
+            try:
+                # Static assets with gzip + ETag 304
+                st_code, hdrs, body = _http_call(f"{base}/", headers={"Accept-Encoding": "gzip"})
+                self.assertEqual(st_code, 200)
+                self.assertEqual(hdrs.get("content-encoding"), "gzip")
+                html = gzip.decompress(body).decode("utf-8")
+                self.assertIn("PineaHome", html)
+                etag = hdrs.get("etag", "")
+                self.assertTrue(etag)
+                st_304, _, _ = _http_call(f"{base}/", headers={"If-None-Match": etag})
+                self.assertEqual(st_304, 304)
+
+                st_js, _, _ = _http_call(f"{base}/static/app.js")
+                self.assertEqual(st_js, 200)
+                st_css, _, _ = _http_call(f"{base}/static/style.css")
+                self.assertEqual(st_css, 200)
+
+                # Status endpoint omits raw entity map
+                st_s, _, s_raw = _http_call(f"{base}/api/status")
+                self.assertEqual(st_s, 200)
+                s_json = json.loads(s_raw.decode("utf-8"))
+                self.assertNotIn("entities", s_json)
+                self.assertEqual(s_json["ha"]["entity_count"], 3)
+                self.assertEqual(s_json["web"]["port"], port)
+
+                # Config endpoint strictly masks secrets
+                st_c, _, c_raw = _http_call(f"{base}/api/config")
+                self.assertEqual(st_c, 200)
+                c_text = c_raw.decode("utf-8")
+                self.assertNotIn(ha_secret, c_text)
+                self.assertNotIn(ai_secret, c_text)
+                c_json = json.loads(c_text)
+                self.assertEqual(c_json["config"]["home_assistant"]["token"], "")
+                self.assertTrue(c_json["secret_status"]["home_assistant.token"]["configured"])
+                self.assertTrue(c_json["secret_status"]["ai.api_key"]["configured"])
+
+                # Entities picker endpoint marks protected entities and filters by domain/query
+                st_e, _, e_raw = _http_call(f"{base}/api/ha/entities?q=cuco")
+                self.assertEqual(st_e, 200)
+                e_json = json.loads(e_raw.decode("utf-8"))
+                self.assertEqual(e_json["count"], 2)
+                self.assertTrue(all(item["protected"] for item in e_json["entities"]))
+
+                st_el, _, el_raw = _http_call(f"{base}/api/ha/entities?domain=light")
+                self.assertEqual(st_el, 200)
+                self.assertEqual(json.loads(el_raw.decode("utf-8"))["count"], 1)
+
+                # Hot-reload config save preserving secrets
+                edited = c_json["config"]
+                edited["ai"]["model"] = "MiniCPM-o-2.6"
+                edited["voice"]["asr_mode"] = "auto"
+                edited["voice"]["wake_word"]["threshold"] = 0.24
+                edited["watchdog"]["temp_throttle_c"] = 82.0
+                edited["rooms"][0]["devices"][0]["aliases"].append("测试别名灯")
+                edited["home_assistant"]["protected_entities"].append("*ups_test*")
+
+                st_save, _, save_raw = _http_call(
+                    f"{base}/api/config",
+                    method="POST",
+                    body={"config": edited},
+                )
+                self.assertEqual(st_save, 200)
+                save_json = json.loads(save_raw.decode("utf-8"))
+                self.assertTrue(save_json["ok"])
+                self.assertFalse(save_json["restart_required"])
+                self.assertNotIn(ha_secret, save_raw.decode("utf-8"))
+
+                self.assertEqual(ctrl.vlm.model, "MiniCPM-o-2.6")
+                self.assertEqual(ctrl.agent.model, "MiniCPM-o-2.6")
+                self.assertEqual(ctrl.asr.asr_mode, "auto")
+                self.assertAlmostEqual(ctrl.wake_listener.threshold, 0.24)
+                self.assertAlmostEqual(ctrl.watchdog.thermal.throttle_c, 82.0)
+                self.assertIn("*ups_test*", ctrl.ha.protected_entities)
+                self.assertEqual(ctrl.ha.token, ha_secret)
+                self.assertEqual(ctrl.vlm.api_key, ai_secret)
+                self.assertTrue(any(a == "测试别名灯" for a, _ in ctrl.agent._device_aliases))
+
+                # Changing web.port reports restart_required=True
+                edited["web"]["port"] = 8099
+                st_port, _, port_raw = _http_call(f"{base}/api/config", method="POST", body={"config": edited})
+                self.assertEqual(st_port, 200)
+                self.assertTrue(json.loads(port_raw.decode("utf-8"))["restart_required"])
+
+                # Invalid config rejected with 400
+                bad = json.loads(json.dumps(edited))
+                bad["voice"]["asr_mode"] = "bogus_mode"
+                st_bad, _, _ = _http_call(f"{base}/api/config", method="POST", body={"config": bad})
+                self.assertEqual(st_bad, 400)
+
+                # Actions endpoint
+                st_act, _, act_raw = _http_call(
+                    f"{base}/api/actions",
+                    method="POST",
+                    body={"action": "set_fill_light", "duty": 25},
+                )
+                self.assertEqual(st_act, 200)
+                self.assertEqual(ctrl.store.status_summary()["fill_light_duty"], 25)
+
+                st_bad_act, _, _ = _http_call(
+                    f"{base}/api/actions",
+                    method="POST",
+                    body={"action": "drop_database"},
+                )
+                self.assertEqual(st_bad_act, 400)
+
+                # Export YAML must stay sanitized
+                st_exp, _, exp_raw = _http_call(f"{base}/api/config/export")
+                self.assertEqual(st_exp, 200)
+                self.assertNotIn(ha_secret, exp_raw.decode("utf-8"))
+            finally:
+                srv.stop()
+
+        self.assertFalse(any(t.name == "pinea-web-admin" and t.is_alive() for t in threading.enumerate()))
+
+    def test_optional_auth_token_enforcement(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self._make_temp_cfg_dir(tmp, {"web": {"auth_token": "pass-pinea-42"}})
+            srv = WebAdminServer(
+                controller=None,
+                base_dir=root,
+                host="127.0.0.1",
+                port=0,
+                picoclaw_dir=None,
+                modelbest_dir=None,
+            )
+            port = srv.start()
+            base = f"http://127.0.0.1:{port}"
+            try:
+                st_auth, _, auth_raw = _http_call(f"{base}/api/auth/status")
+                self.assertEqual(st_auth, 200)
+                self.assertEqual(
+                    json.loads(auth_raw.decode("utf-8")),
+                    {"auth_required": True, "authenticated": False},
+                )
+
+                st_no, _, _ = _http_call(f"{base}/api/config")
+                self.assertEqual(st_no, 401)
+
+                st_bad, _, _ = _http_call(f"{base}/api/config", headers={"X-Pinea-Token": "wrong"})
+                self.assertEqual(st_bad, 401)
+
+                st_ok, _, ok_raw = _http_call(f"{base}/api/config", headers={"X-Pinea-Token": "pass-pinea-42"})
+                self.assertEqual(st_ok, 200)
+                self.assertNotIn("pass-pinea-42", ok_raw.decode("utf-8"))
+
+                st_bearer, _, _ = _http_call(
+                    f"{base}/api/status",
+                    headers={"Authorization": "Bearer pass-pinea-42"},
+                )
+                self.assertEqual(st_bearer, 200)
+            finally:
+                srv.stop()
+
+    def test_diagnostics_and_protected_tts_guard(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self._make_temp_cfg_dir(
+                tmp,
+                {
+                    "home_assistant": {
+                        "token": "ha-diag-tok-999",
+                        "protected_entities": ["switch.cuco_cn_845634950_v3"],
+                    },
+                    "ai": {
+                        "api_base": "https://api.modelbest.cn/v1",
+                        "api_key": "ai-diag-key-888",
+                    },
+                },
+            )
+            cfg = load_config(root, picoclaw_dir=None, modelbest_dir=None)
+            ctrl = PineaHomeController(cfg, base_dir=root)
+            fake_sess = _FakeDiagSession()
+            srv = WebAdminServer(
+                ctrl,
+                base_dir=root,
+                host="127.0.0.1",
+                port=0,
+                picoclaw_dir=None,
+                modelbest_dir=None,
+                diag_session=fake_sess,
+            )
+            port = srv.start()
+            base = f"http://127.0.0.1:{port}"
+            try:
+                st_ha, _, raw_ha = _http_call(f"{base}/api/test/ha", method="POST", body={})
+                self.assertEqual(st_ha, 200)
+                self.assertTrue(json.loads(raw_ha.decode("utf-8"))["ok"])
+                self.assertNotIn("ha-diag-tok-999", raw_ha.decode("utf-8"))
+
+                st_asr, _, raw_asr = _http_call(f"{base}/api/test/asr", method="POST", body={})
+                self.assertEqual(st_asr, 200)
+                self.assertTrue(json.loads(raw_asr.decode("utf-8"))["ok"])
+
+                st_llm, _, raw_llm = _http_call(f"{base}/api/test/llm", method="POST", body={})
+                self.assertEqual(st_llm, 200)
+                res_llm = json.loads(raw_llm.decode("utf-8"))
+                self.assertTrue(res_llm["ok"])
+                self.assertEqual(res_llm["reply"], "OK")
+                self.assertNotIn("ai-diag-key-888", raw_llm.decode("utf-8"))
+
+                st_tts, _, _ = _http_call(
+                    f"{base}/api/test/tts",
+                    method="POST",
+                    body={"mode": "ha_speaker", "speaker_entity": "switch.cuco_cn_845634950_v3"},
+                )
+                self.assertEqual(st_tts, 403)
+            finally:
+                srv.stop()
+
+
+if __name__ == "__main__":
+    unittest.main()

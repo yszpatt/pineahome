@@ -1,0 +1,19 @@
+id: pinea_home
+name: PineaHome
+name[zh]: 松果智控终端
+version: 0.1.0
+icon: icon.png
+author: Zhenix
+desc: Living-room smart home control terminal and active spatial assistant for MaixCAM2
+desc[zh]: 面向客厅桌面的松果CAM 智能家居控制终端与主动空间感知助手
+exclude:
+  - dist
+  - tests
+  - scripts
+  - screenshots
+  - data
+  - tmp
+  - config.local.yaml
+  - __pycache__
+  - .git
+  - .DS_Store

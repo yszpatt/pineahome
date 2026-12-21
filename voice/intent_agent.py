@@ -1,0 +1,402 @@
+"""Two-tier voice intent agent: deterministic offline Chinese rules + LLM/VLM tool calling."""
+from dataclasses import dataclass, field
+import json
+import logging
+import re
+from typing import Any
+
+import requests
+
+from core.modelbest_auth import load_modelbest_signer, post_chat_completions
+from core.state_store import StateStore
+from ha.tools import HAToolExecutor, TOOL_SCHEMAS
+
+logger = logging.getLogger(__name__)
+
+VISUAL_KEYWORDS = ("看", "画面", "沙发上", "宠物", "猫", "狗", "窗户", "门口", "有人", "客厅里")
+
+
+@dataclass
+class IntentResult:
+    handled: bool
+    reply: str
+    mode: str = "rule"  # rule | llm | error
+    actions: list[dict[str, Any]] = field(default_factory=list)
+    needs_confirmation: bool = False
+
+
+class VoiceIntentAgent:
+    """Resolves Chinese voice commands locally first, then falls back to multimodal LLM."""
+
+    def __init__(
+        self,
+        cfg: dict[str, Any],
+        ha_tools: HAToolExecutor,
+        state_store: StateStore,
+        vision_pipeline: Any = None,
+        session: requests.Session | None = None,
+        device_signer: Any = None,
+    ) -> None:
+        self.cfg = cfg
+        self.tools = ha_tools
+        self.store = state_store
+        self.vision = vision_pipeline
+        self.session = session or requests.Session()
+
+        ai_cfg = cfg.get("ai", {})
+        self.api_base = str(ai_cfg.get("api_base", "")).strip().rstrip("/")
+        self.api_key = str(ai_cfg.get("api_key", "")).strip()
+        self.auth_mode = str(ai_cfg.get("auth_mode", "")).strip()
+        self.model = str(ai_cfg.get("model", "MiniCPM-V-4.7-35B-A3B")).strip()
+        self.timeout_s = max(2.0, float(ai_cfg.get("timeout_s", 12.0)))
+
+        self.device_signer = device_signer
+        if self.device_signer is None and not self.api_key and self.auth_mode == "modelbest_devsig":
+            self.device_signer = load_modelbest_signer()
+
+        self._device_aliases = self._build_device_aliases()
+        self._scene_aliases = self._build_scene_aliases()
+
+    def apply_config(self, cfg: dict[str, Any]) -> None:
+        """Hot-reload AI credentials, model, and device/scene voice aliases."""
+        self.cfg = cfg
+        ai_cfg = cfg.get("ai", {})
+        self.api_base = str(ai_cfg.get("api_base", "")).strip().rstrip("/")
+        self.api_key = str(ai_cfg.get("api_key", "")).strip()
+        self.auth_mode = str(ai_cfg.get("auth_mode", "")).strip()
+        self.model = str(ai_cfg.get("model", "MiniCPM-V-4.7-35B-A3B")).strip()
+        self.timeout_s = max(2.0, float(ai_cfg.get("timeout_s", 12.0)))
+        if self.api_key:
+            self.device_signer = None
+        elif self.auth_mode == "modelbest_devsig":
+            if self.device_signer is None:
+                self.device_signer = load_modelbest_signer()
+        else:
+            self.device_signer = None
+        self._device_aliases = self._build_device_aliases()
+        self._scene_aliases = self._build_scene_aliases()
+
+    @property
+    def llm_configured(self) -> bool:
+        return bool(self.api_base and (self.api_key or self.device_signer is not None))
+
+    def _build_device_aliases(self) -> list[tuple[str, dict[str, Any]]]:
+        pairs: list[tuple[str, dict[str, Any]]] = []
+        for room in self.cfg.get("rooms", []):
+            room_name = str(room.get("name", ""))
+            for dev in room.get("devices", []):
+                info = dict(dev)
+                info["room_name"] = room_name
+                names = [str(dev.get("name", ""))] + [str(a) for a in dev.get("aliases", [])]
+                for alias in names:
+                    a = alias.strip()
+                    if a:
+                        pairs.append((a, info))
+        pairs.sort(key=lambda x: len(x[0]), reverse=True)
+        return pairs
+
+    def _build_scene_aliases(self) -> list[tuple[str, dict[str, Any]]]:
+        pairs: list[tuple[str, dict[str, Any]]] = []
+        for sc in self.cfg.get("scenes", []):
+            names = [str(sc.get("name", ""))] + [str(a) for a in sc.get("aliases", [])]
+            for alias in names:
+                a = alias.strip()
+                if a:
+                    pairs.append((a, dict(sc)))
+        pairs.sort(key=lambda x: len(x[0]), reverse=True)
+        return pairs
+
+    def handle_text(self, text: str) -> IntentResult:
+        query = (text or "").strip()
+        if not query:
+            return IntentResult(handled=False, reply="没有听清，请再说一次", mode="rule")
+
+        # Tier 1: Deterministic fast Chinese rule parser (works completely offline from internet)
+        rule_res = self._try_rule_intent(query)
+        if rule_res is not None:
+            return rule_res
+
+        # Tier 2: Multimodal LLM with HA Tool Calling
+        if self.llm_configured:
+            return self._run_llm_intent(query)
+
+        return IntentResult(
+            handled=False,
+            reply=f"暂未匹配到指令“{query}”，可在系统配置中接入 MiniCPM API 处理复杂语义。",
+            mode="rule",
+        )
+
+    def _try_rule_intent(self, text: str) -> IntentResult | None:
+        # 1. Privacy mode
+        if "隐私" in text:
+            if any(w in text for w in ("关闭", "退出", "取消", "恢复")):
+                self.tools.execute("device_set_privacy_mode", {"enabled": False})
+                return IntentResult(handled=True, reply="已关闭隐私模式，恢复客厅感知", mode="rule")
+            if any(w in text for w in ("打开", "开启", "进入")):
+                self.tools.execute("device_set_privacy_mode", {"enabled": True})
+                return IntentResult(handled=True, reply="已开启硬件级隐私模式，摄像头已关闭", mode="rule")
+
+        # 2. Fill light
+        if "补光灯" in text:
+            if any(w in text for w in ("关", "灭")):
+                self.tools.execute("device_set_fill_light", {"duty": 0})
+                return IntentResult(handled=True, reply="已关闭正面补光灯", mode="rule")
+            pct_match = re.search(r"(\d{1,3})\s*%?", text)
+            duty = int(pct_match.group(1)) if pct_match else 60
+            duty = max(10, min(100, duty))
+            self.tools.execute("device_set_fill_light", {"duty": duty})
+            return IntentResult(handled=True, reply=f"已将补光灯亮度调至 {duty}%", mode="rule")
+
+        # 3. All lights batch control
+        if any(p in text for p in ("所有灯", "全部灯", "全屋灯", "全关灯")):
+            turn_on = any(w in text for w in ("打开", "开启", "全开")) and "全关" not in text
+            lights = [
+                dev["entity_id"]
+                for room in self.cfg.get("rooms", [])
+                for dev in room.get("devices", [])
+                if dev.get("type") == "light"
+            ]
+            for eid in lights:
+                self.tools.execute("ha_control_light", {"entity_id": eid, "on": turn_on})
+            verb = "打开" if turn_on else "关闭"
+            return IntentResult(handled=True, reply=f"已{verb}全部 {len(lights)} 盏灯", mode="rule")
+
+        # 4. Scenes
+        for alias, sc in self._scene_aliases:
+            if alias in text:
+                res = self.tools.execute("ha_trigger_scene", {"scene_id": sc["id"]})
+                if res.get("ok"):
+                    return IntentResult(handled=True, reply=f"已为您切换到{sc['name']}", mode="rule")
+                return IntentResult(
+                    handled=True,
+                    reply=f"触发{sc['name']}失败：{res.get('message') or res.get('error')}",
+                    mode="rule",
+                )
+
+        # 5. Individual configured devices
+        for alias, dev in self._device_aliases:
+            if alias not in text:
+                continue
+            eid = str(dev["entity_id"])
+            dtype = str(dev.get("type", ""))
+            dname = str(dev.get("name", alias))
+
+            if dtype == "light":
+                pct_m = re.search(r"(\d{1,3})\s*%", text)
+                verb_text = text.replace(alias, "")
+                if any(w in verb_text for w in ("关", "灭")) and "开" not in verb_text:
+                    res = self.tools.execute("ha_control_light", {"entity_id": eid, "on": False})
+                    reply = f"已关闭{dname}" if res.get("ok") else f"关闭{dname}失败：{res.get('error')}"
+                    return IntentResult(handled=True, reply=reply, mode="rule")
+                if pct_m:
+                    brightness = int(pct_m.group(1))
+                elif any(w in verb_text for w in ("调暗", "暗一点", "暗些", "柔和", "夜灯")):
+                    brightness = 25
+                elif any(w in verb_text for w in ("调亮", "亮一点", "亮些", "最亮", "明亮")):
+                    brightness = 100
+                elif any(w in verb_text for w in ("一半", "适中", "舒适")):
+                    brightness = 60
+                else:
+                    brightness = None
+                res = self.tools.execute(
+                    "ha_control_light",
+                    {"entity_id": eid, "on": True, "brightness_pct": brightness},
+                )
+                suffix = f"并调至 {brightness}%" if brightness else ""
+                reply = f"已打开{dname}{suffix}" if res.get("ok") else f"操作{dname}失败：{res.get('error')}"
+                return IntentResult(handled=True, reply=reply, mode="rule")
+
+            if dtype == "climate":
+                if any(w in text for w in ("关", "停")) and "打开" not in text:
+                    res = self.tools.execute("ha_control_climate", {"entity_id": eid, "hvac_mode": "off"})
+                    reply = f"已关闭{dname}" if res.get("ok") else f"关闭{dname}失败：{res.get('error')}"
+                    return IntentResult(handled=True, reply=reply, mode="rule")
+
+                temp_m = re.search(r"(\d{2}(?:\.\d)?)\s*[度℃]?", text)
+                temp = float(temp_m.group(1)) if temp_m else None
+                mode = None
+                if "制冷" in text:
+                    mode = "cool"
+                elif "制热" in text:
+                    mode = "heat"
+                elif "除湿" in text:
+                    mode = "dry"
+                elif "自动" in text:
+                    mode = "auto"
+                res = self.tools.execute(
+                    "ha_control_climate",
+                    {"entity_id": eid, "hvac_mode": mode, "temperature": temp},
+                )
+                detail = f"设为 {temp:g}℃" if temp is not None else "已开启"
+                reply = f"{dname}{detail}" if res.get("ok") else f"调节{dname}失败：{res.get('error')}"
+                return IntentResult(handled=True, reply=reply, mode="rule")
+
+            if dtype == "cover":
+                if any(w in text for w in ("停", "暂停")):
+                    action, verb = "stop", "已暂停"
+                elif any(w in text for w in ("关", "拉上", "合上")):
+                    action, verb = "close", "正在关闭"
+                else:
+                    action, verb = "open", "正在打开"
+                res = self.tools.execute("ha_control_cover", {"entity_id": eid, "action": action})
+                reply = f"{verb}{dname}" if res.get("ok") else f"控制{dname}失败：{res.get('error')}"
+                return IntentResult(handled=True, reply=reply, mode="rule")
+
+            if dtype == "lock":
+                if any(w in text for w in ("开", "解锁")):
+                    res = self.tools.execute(
+                        "ha_call_service",
+                        {"domain": "lock", "service": "unlock", "entity_id": eid},
+                    )
+                    if res.get("status") == "needs_confirmation":
+                        return IntentResult(
+                            handled=True,
+                            reply="门锁解锁属于高危操作，请在屏幕弹窗点击确认。",
+                            mode="rule",
+                            needs_confirmation=True,
+                        )
+                    return IntentResult(handled=True, reply=f"已解锁{dname}", mode="rule")
+                res = self.tools.execute(
+                    "ha_call_service",
+                    {"domain": "lock", "service": "lock", "entity_id": eid},
+                )
+                return IntentResult(
+                    handled=True,
+                    reply=f"已上锁{dname}" if res.get("ok") else f"锁门失败：{res.get('error')}",
+                    mode="rule",
+                )
+
+            if dtype == "switch":
+                verb_text = text.replace(alias, "")
+                svc = (
+                    "turn_off"
+                    if (any(w in verb_text for w in ("关", "停")) and "开" not in verb_text)
+                    else "turn_on"
+                )
+                res = self.tools.execute(
+                    "ha_call_service",
+                    {"domain": "switch", "service": svc, "entity_id": eid},
+                )
+                verb = "关闭" if svc == "turn_off" else "打开"
+                return IntentResult(
+                    handled=True,
+                    reply=f"已{verb}{dname}" if res.get("ok") else f"操作{dname}失败：{res.get('error')}",
+                    mode="rule",
+                )
+
+        return None
+
+    def _run_llm_intent(self, query: str) -> IntentResult:
+        import base64
+
+        snap = self.store.snapshot()
+        rooms_ctx = [
+            {
+                "room": r["name"],
+                "devices": [
+                    {
+                        "name": d["name"],
+                        "entity_id": d["entity_id"],
+                        "type": d["type"],
+                        "state": (snap["entities"].get(d["entity_id"]) or {}).get("state", "unknown"),
+                    }
+                    for d in r.get("devices", [])
+                ],
+            }
+            for r in self.cfg.get("rooms", [])
+        ]
+        scenes_ctx = [{"id": s["id"], "name": s["name"]} for s in self.cfg.get("scenes", [])]
+
+        user_content: Any = query
+        if (
+            self.vision is not None
+            and not snap["privacy_mode"]
+            and any(k in query for k in VISUAL_KEYWORDS)
+        ):
+            jpeg = self.vision.capture_jpeg_bytes()
+            if jpeg:
+                b64 = base64.b64encode(jpeg).decode("ascii")
+                user_content = [
+                    {"type": "text", "text": query},
+                    {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}},
+                ]
+
+        messages: list[dict[str, Any]] = [
+            {
+                "role": "system",
+                "content": (
+                    "你是客厅桌面智能家居中控助手 PineaHome。请优先通过工具调用控制设备或查询状态，"
+                    "并用简洁友好的中文回复（不超过40字）。\n"
+                    f"房间与设备列表: {json.dumps(rooms_ctx, ensure_ascii=False)}\n"
+                    f"可用场景: {json.dumps(scenes_ctx, ensure_ascii=False)}"
+                ),
+            },
+            {"role": "user", "content": user_content},
+        ]
+
+        executed_actions: list[dict[str, Any]] = []
+
+        try:
+            for _ in range(3):
+                payload = {
+                    "model": self.model,
+                    "messages": messages,
+                    "tools": TOOL_SCHEMAS,
+                    "temperature": 0.2,
+                    "max_tokens": 300,
+                }
+                resp = post_chat_completions(
+                    self.session,
+                    api_base=self.api_base,
+                    payload=payload,
+                    timeout_s=self.timeout_s,
+                    api_key=self.api_key,
+                    device_signer=self.device_signer,
+                )
+                msg = resp.json().get("choices", [{}])[0].get("message", {})
+                tool_calls = msg.get("tool_calls") or []
+                if not tool_calls:
+                    reply = str(msg.get("content") or "已处理完成").strip()
+                    return IntentResult(handled=True, reply=reply, mode="llm", actions=executed_actions)
+
+                messages.append(msg)
+                for tc in tool_calls:
+                    fn = tc.get("function", {})
+                    tname = str(fn.get("name", ""))
+                    raw_args = fn.get("arguments", "{}")
+                    try:
+                        targs = json.loads(raw_args) if isinstance(raw_args, str) else dict(raw_args)
+                    except ValueError:
+                        targs = {}
+                    res = self.tools.execute(tname, targs)
+                    executed_actions.append({"tool": tname, "args": targs, "result": res})
+                    if res.get("status") == "needs_confirmation":
+                        return IntentResult(
+                            handled=True,
+                            reply=str(res.get("message") or "请在屏幕确认高危操作"),
+                            mode="llm",
+                            actions=executed_actions,
+                            needs_confirmation=True,
+                        )
+                    messages.append(
+                        {
+                            "role": "tool",
+                            "tool_call_id": tc.get("id", tname),
+                            "content": json.dumps(res, ensure_ascii=False),
+                        }
+                    )
+
+            return IntentResult(
+                handled=True,
+                reply="已为您执行相关操作",
+                mode="llm",
+                actions=executed_actions,
+            )
+        except Exception as exc:
+            logger.warning("LLM intent error: %s", exc)
+            return IntentResult(
+                handled=False,
+                reply=f"云端对话暂时不可用：{exc}",
+                mode="error",
+                actions=executed_actions,
+            )
