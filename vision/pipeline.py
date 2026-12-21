@@ -339,7 +339,7 @@ class VisionPipeline:
                     nh = max(1, int(h * max_width / float(w)))
                     img = img.resize((max_width, nh))
                 if masks:
-                    apply_privacy_masks(img, masks)
+                    apply_privacy_masks(img, masks, strict=True)
                 buf = io.BytesIO()
                 img.save(buf, format="JPEG", quality=quality)
                 return buf.getvalue()
@@ -374,7 +374,7 @@ class VisionPipeline:
                     except Exception:
                         img = frame
             if masks:
-                apply_privacy_masks(img, masks)
+                apply_privacy_masks(img, masks, strict=True)
             to_jpeg = getattr(img, "to_jpeg", None)
             if not callable(to_jpeg):
                 to_bytes = getattr(img, "to_bytes", None)

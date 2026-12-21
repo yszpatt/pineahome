@@ -325,8 +325,60 @@ class MemoryKeyframeRing:
         }
 
 
-def apply_privacy_masks(img: Any, masks: list[list[float]] | None) -> Any:
-    """Paint normalized privacy mask rectangles black on PIL or maix image objects."""
+_MASK_WARN_INTERVAL_S = 30.0
+_mask_warn_lock = threading.Lock()
+_mask_warn_last: dict[str, float] = {}
+_black_color_lock = threading.Lock()
+_black_color_cache: tuple[Any, Any] | None = None
+
+
+def _warn_mask_failure_throttled(key: str, message: str, *args: Any) -> None:
+    """Emit at most one mask-failure warning per key every 30 seconds."""
+    now = time.monotonic()
+    with _mask_warn_lock:
+        last = _mask_warn_last.get(key)
+        if last is not None and (now - last) < _MASK_WARN_INTERVAL_S:
+            return
+        _mask_warn_last[key] = now
+    logger.warning(message, *args)
+
+
+def _get_maix_black_color() -> Any:
+    """Return a cached maix.image.Color(0, 0, 0), preferring Color.from_rgb."""
+    global _black_color_cache
+    try:
+        from maix import image as _maix_image  # type: ignore
+    except Exception:
+        return None
+    color_cls = getattr(_maix_image, "Color", None)
+    if color_cls is None:
+        return None
+    with _black_color_lock:
+        if _black_color_cache is not None and _black_color_cache[0] is color_cls:
+            return _black_color_cache[1]
+        try:
+            from_rgb = getattr(color_cls, "from_rgb", None)
+            if callable(from_rgb):
+                color = from_rgb(0, 0, 0)
+            else:
+                color = color_cls(0, 0, 0)
+        except Exception:
+            return None
+        _black_color_cache = (color_cls, color)
+        return color
+
+
+def apply_privacy_masks(
+    img: Any,
+    masks: list[list[float]] | None,
+    *,
+    strict: bool = False,
+) -> Any:
+    """Paint normalized privacy mask rectangles black on PIL or maix image objects.
+
+    When strict is True and any valid mask cannot be drawn, raise RuntimeError so
+    callers can fail closed instead of releasing an unmasked frame.
+    """
     if img is None or not masks:
         return img
     boxes: list[tuple[float, float, float, float]] = []
@@ -347,14 +399,25 @@ def apply_privacy_masks(img: Any, masks: list[list[float]] | None) -> Any:
     if not boxes:
         return img
 
+    pil_error: str | None = None
+    failed_boxes = 0
+    first_error = ""
+    warn_key = "draw_rect"
+    warn_message = "draw_rect privacy mask failed: %s"
+
     # Pillow Image path
-    if hasattr(img, "size") and hasattr(img, "mode") and hasattr(img, "load"):
+    if (
+        hasattr(img, "convert")
+        and not callable(getattr(img, "size", None))
+        and hasattr(img, "mode")
+        and hasattr(img, "load")
+    ):
         try:
             from PIL import ImageDraw
 
             w, h = img.size
             if w <= 0 or h <= 0:
-                return img
+                raise ValueError(f"invalid image size {w}x{h}")
             draw = ImageDraw.Draw(img)
             mode = str(getattr(img, "mode", "")).upper()
             if mode in ("L", "1", "I", "F"):
@@ -369,10 +432,15 @@ def apply_privacy_masks(img: Any, masks: list[list[float]] | None) -> Any:
                 px2 = int(round(x2 * w))
                 py2 = int(round(y2 * h))
                 if px2 <= px1 or py2 <= py1:
+                    failed_boxes += 1
+                    if not first_error:
+                        first_error = f"mask box rounded to empty rectangle: {(x1, y1, x2, y2)}"
                     continue
                 draw.rectangle((px1, py1, min(w, px2) - 1, min(h, py2) - 1), fill=fill)
-            return img
+            if failed_boxes == 0:
+                return img
         except Exception as exc:
+            pil_error = str(exc)
             logger.debug("PIL privacy mask path failed (%s); trying draw_rect fallback", exc)
 
     # maix.image.Image / draw_rect-compatible path
@@ -383,39 +451,67 @@ def apply_privacy_masks(img: Any, masks: list[list[float]] | None) -> Any:
         try:
             w = int(w_attr() if callable(w_attr) else w_attr)
             h = int(h_attr() if callable(h_attr) else h_attr)
+            if w <= 0 or h <= 0:
+                raise ValueError(f"invalid image size {w}x{h}")
         except Exception as exc:
-            logger.debug("Unable to read image dimensions for privacy masks: %s", exc)
-            return img
-        if w <= 0 or h <= 0:
-            return img
-        color: Any = 0
-        try:
-            from maix import image as _maix_image  # type: ignore
-
-            color = _maix_image.Color(0, 0, 0)
-        except Exception:
-            maker = getattr(img, "make_color", None)
-            if callable(maker):
-                try:
-                    color = maker((0, 0, 0))
-                except Exception:
+            failed_boxes = max(failed_boxes, len(boxes))
+            if not first_error:
+                first_error = f"unable to read image dimensions: {exc}"
+            warn_key = "draw_rect_dims"
+            warn_message = "draw_rect privacy mask failed: %s"
+        else:
+            color = _get_maix_black_color()
+            if color is None:
+                maker = getattr(img, "make_color", None)
+                if callable(maker):
+                    try:
+                        color = maker((0, 0, 0))
+                    except Exception:
+                        color = 0
+                else:
                     color = 0
-        for x1, y1, x2, y2 in boxes:
-            px1 = int(round(x1 * w))
-            py1 = int(round(y1 * h))
-            px2 = int(round(x2 * w))
-            py2 = int(round(y2 * h))
-            bw = px2 - px1
-            bh = py2 - py1
-            if bw <= 0 or bh <= 0:
-                continue
-            try:
-                draw_rect(px1, py1, bw, bh, color, thickness=-1)
-            except TypeError:
+            for x1, y1, x2, y2 in boxes:
+                px1 = int(round(x1 * w))
+                py1 = int(round(y1 * h))
+                px2 = int(round(x2 * w))
+                py2 = int(round(y2 * h))
+                bw = px2 - px1
+                bh = py2 - py1
+                if bw <= 0 or bh <= 0:
+                    failed_boxes += 1
+                    if not first_error:
+                        first_error = f"mask box rounded to empty rectangle: {(x1, y1, x2, y2)}"
+                    continue
                 try:
-                    draw_rect(px1, py1, bw, bh, color, -1)
+                    draw_rect(px1, py1, bw, bh, color, thickness=-1)
+                except TypeError:
+                    try:
+                        draw_rect(px1, py1, bw, bh, color, -1)
+                    except Exception as exc:
+                        failed_boxes += 1
+                        if not first_error:
+                            first_error = str(exc)
+                            warn_key = "draw_rect_fallback"
+                            warn_message = "draw_rect privacy mask fallback failed: %s"
                 except Exception as exc:
-                    logger.warning("draw_rect privacy mask fallback failed: %s", exc)
-            except Exception as exc:
-                logger.warning("draw_rect privacy mask failed: %s", exc)
+                    failed_boxes += 1
+                    if not first_error:
+                        first_error = str(exc)
+    else:
+        failed_boxes = len(boxes)
+        if not first_error:
+            first_error = pil_error or "no supported image adapter (PIL/draw_rect unavailable)"
+            warn_key = "unsupported"
+            warn_message = "privacy mask failed: unsupported image adapter: %s"
+
+    if failed_boxes > 0:
+        _warn_mask_failure_throttled(
+            warn_key,
+            warn_message,
+            first_error or f"{failed_boxes}/{len(boxes)} masks not drawn",
+        )
+        if strict:
+            raise RuntimeError(
+                f"privacy mask failed for {failed_boxes}/{len(boxes)} masks: {first_error}"
+            )
     return img
