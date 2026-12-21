@@ -324,7 +324,12 @@ class VisionPipeline:
             return None
         masks = self.privacy_masks if apply_masks else []
         # Pillow path (host tests / preview shim)
-        if hasattr(frame, "size") and hasattr(frame, "mode") and hasattr(frame, "save"):
+        if (
+            hasattr(frame, "convert")
+            and not callable(getattr(frame, "size", None))
+            and hasattr(frame, "mode")
+            and hasattr(frame, "save")
+        ):
             try:
                 img = frame.copy() if hasattr(frame, "copy") else frame
                 if getattr(img, "mode", "") != "RGB":

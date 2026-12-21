@@ -389,12 +389,17 @@ def apply_privacy_masks(img: Any, masks: list[list[float]] | None) -> Any:
         if w <= 0 or h <= 0:
             return img
         color: Any = 0
-        maker = getattr(img, "make_color", None)
-        if callable(maker):
-            try:
-                color = maker((0, 0, 0))
-            except Exception:
-                color = 0
+        try:
+            from maix import image as _maix_image  # type: ignore
+
+            color = _maix_image.Color(0, 0, 0)
+        except Exception:
+            maker = getattr(img, "make_color", None)
+            if callable(maker):
+                try:
+                    color = maker((0, 0, 0))
+                except Exception:
+                    color = 0
         for x1, y1, x2, y2 in boxes:
             px1 = int(round(x1 * w))
             py1 = int(round(y1 * h))
@@ -410,7 +415,7 @@ def apply_privacy_masks(img: Any, masks: list[list[float]] | None) -> Any:
                 try:
                     draw_rect(px1, py1, bw, bh, color, -1)
                 except Exception as exc:
-                    logger.debug("draw_rect privacy mask fallback failed: %s", exc)
+                    logger.warning("draw_rect privacy mask fallback failed: %s", exc)
             except Exception as exc:
-                logger.debug("draw_rect privacy mask failed: %s", exc)
+                logger.warning("draw_rect privacy mask failed: %s", exc)
     return img
