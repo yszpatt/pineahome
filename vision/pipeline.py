@@ -1,6 +1,10 @@
 """Single-owner Camera + AX630C NPU vision pipeline with strict privacy cleanup."""
+from __future__ import annotations
+
+import io
 import logging
 from pathlib import Path
+import queue
 import threading
 import time
 from typing import Any
@@ -8,10 +12,24 @@ from typing import Any
 from core.event_bus import EventBus
 from core.state_store import StateStore
 from ha.tools import HAToolExecutor
+from vision.motion import (
+    MemoryKeyframeRing,
+    MotionDetector,
+    apply_privacy_masks,
+    extract_gray_grid,
+)
 from vision.rules import Detection, RuleTrigger, SpatialRuleEngine, audit_leave_home
-from vision.vlm_client import VLMClient
+from vision.vlm_client import VLMClient, VLMDecision, is_cloud_upload_allowed
 
 logger = logging.getLogger(__name__)
+
+TASK_PRIORITIES: dict[str, int] = {
+    "qa": 0,
+    "alert_verify": 1,
+    "change_digest": 2,
+    "periodic_digest": 3,
+}
+VLM_QUEUE_MAXSIZE = 4
 
 
 class VisionPipeline:
@@ -26,6 +44,8 @@ class VisionPipeline:
         tts_router: Any,
         state_store: StateStore,
         event_bus: EventBus,
+        event_store: Any = None,
+        alert_dispatcher: Any = None,
     ) -> None:
         self.cfg = cfg
         self.rules = rule_engine
@@ -34,6 +54,8 @@ class VisionPipeline:
         self.tts = tts_router
         self.store = state_store
         self.bus = event_bus
+        self.event_store = event_store
+        self.dispatcher = alert_dispatcher
 
         v_cfg = cfg.get("vision", {})
         self.idle_fps = max(1, int(v_cfg.get("idle_fps", 2)))
@@ -41,6 +63,29 @@ class VisionPipeline:
         self.preview_size = tuple(v_cfg.get("preview_size", [320, 240]))
         self.model_candidates = list(v_cfg.get("model_candidates", []))
         self.conf_threshold = float(v_cfg.get("confidence_threshold", 0.45))
+
+        motion_cfg = v_cfg.get("motion", {}) if isinstance(v_cfg, dict) else {}
+        grid = motion_cfg.get("grid_size", [32, 24])
+        grid_size = (int(grid[0]), int(grid[1])) if isinstance(grid, (list, tuple)) and len(grid) == 2 else (32, 24)
+        self.motion_enabled = bool(motion_cfg.get("enabled", True))
+        self.motion = MotionDetector(
+            grid_size=grid_size,
+            sensitivity=float(motion_cfg.get("sensitivity", 0.08)),
+            settle_delay_s=float(motion_cfg.get("settle_delay_s", 1.5)),
+        )
+
+        ring_cfg = v_cfg.get("frame_ring", {}) if isinstance(v_cfg, dict) else {}
+        self.frame_max_width = max(16, int(ring_cfg.get("max_width", 512)))
+        self.frame_jpeg_quality = max(1, min(95, int(ring_cfg.get("jpeg_quality", 70))))
+        self.frame_ring = MemoryKeyframeRing(
+            max_frames=int(ring_cfg.get("max_frames", 3)),
+            max_total_bytes=int(ring_cfg.get("max_total_bytes", 153600)),
+            ttl_s=float(ring_cfg.get("ttl_s", 60.0)),
+        )
+        privacy_cfg = v_cfg.get("privacy", {}) if isinstance(v_cfg, dict) else {}
+        self.privacy_masks: list[list[float]] = [
+            list(m) for m in privacy_cfg.get("privacy_masks", []) if isinstance(m, (list, tuple)) and len(m) == 4
+        ]
 
         self._cam_lock = threading.Lock()
         self._cam = None
@@ -50,15 +95,24 @@ class VisionPipeline:
         self._prev_motion_gray = None
         self._fps = 0.0
         self._last_frame_ts = 0.0
+        self._last_ring_push_ts = 0.0
 
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
+
+        self._vlm_queue: queue.PriorityQueue = queue.PriorityQueue(maxsize=VLM_QUEUE_MAXSIZE)
+        self._vlm_worker: threading.Thread | None = None
+        self._worker_stop = threading.Event()
+        self._vlm_seq = 0
+        self._vlm_seq_lock = threading.Lock()
+        self._dedup_lock = threading.Lock()
+        self._inflight_keys: set[str] = set()
 
         self.bus.subscribe("device.privacy_changed", self._on_privacy_event)
         self.bus.subscribe("scene.triggered", self._on_scene_triggered)
 
     def apply_config(self, cfg: dict[str, Any]) -> None:
-        """Hot-reload FPS targets, detection threshold, and candidate models."""
+        """Hot-reload FPS targets, detection threshold, motion, ring, and privacy masks."""
         self.cfg = cfg
         v_cfg = cfg.get("vision", {})
         self.idle_fps = max(1, int(v_cfg.get("idle_fps", 2)))
@@ -66,14 +120,50 @@ class VisionPipeline:
         self.conf_threshold = float(v_cfg.get("confidence_threshold", 0.45))
         self.model_candidates = list(v_cfg.get("model_candidates", []))
 
+        motion_cfg = v_cfg.get("motion", {}) if isinstance(v_cfg, dict) else {}
+        grid = motion_cfg.get("grid_size", [32, 24])
+        grid_size = (int(grid[0]), int(grid[1])) if isinstance(grid, (list, tuple)) and len(grid) == 2 else (32, 24)
+        self.motion_enabled = bool(motion_cfg.get("enabled", True))
+        self.motion = MotionDetector(
+            grid_size=grid_size,
+            sensitivity=float(motion_cfg.get("sensitivity", 0.08)),
+            settle_delay_s=float(motion_cfg.get("settle_delay_s", 1.5)),
+        )
+
+        ring_cfg = v_cfg.get("frame_ring", {}) if isinstance(v_cfg, dict) else {}
+        self.frame_max_width = max(16, int(ring_cfg.get("max_width", 512)))
+        self.frame_jpeg_quality = max(1, min(95, int(ring_cfg.get("jpeg_quality", 70))))
+        self.frame_ring.max_frames = max(1, int(ring_cfg.get("max_frames", 3)))
+        self.frame_ring.max_total_bytes = max(0, int(ring_cfg.get("max_total_bytes", 153600)))
+        self.frame_ring.ttl_s = max(0.0, float(ring_cfg.get("ttl_s", 60.0)))
+
+        privacy_cfg = v_cfg.get("privacy", {}) if isinstance(v_cfg, dict) else {}
+        self.privacy_masks = [
+            list(m) for m in privacy_cfg.get("privacy_masks", []) if isinstance(m, (list, tuple)) and len(m) == 4
+        ]
+
     def _on_privacy_event(self, event: Any) -> None:
         if event.payload.get("enabled"):
+            # Immediately release all in-memory camera frames before closing camera.
+            self.frame_ring.clear()
             self.close_camera()
 
     def _on_scene_triggered(self, event: Any) -> None:
         scene_id = event.payload.get("scene_id")
         if scene_id == "scene.leave_home":
             self.run_leave_audit()
+
+    def _current_arming_mode(self) -> str:
+        try:
+            vis = self.store.snapshot().get("vision_status", {})
+            mode = str(vis.get("arming_mode", "")).strip().lower()
+            if mode in ("home", "away", "night"):
+                return mode
+        except Exception:
+            pass
+        monitor = self.cfg.get("vision", {}).get("monitor", {})
+        mode = str(monitor.get("arming_mode", "home") or "home").strip().lower()
+        return mode if mode in ("home", "away", "night") else "home"
 
     def run_leave_audit(self) -> list[dict[str, str]]:
         """Check configured lights/windows when leaving home."""
@@ -82,10 +172,21 @@ class VisionPipeline:
             return []
         names = "、".join(item["name"] for item in forgotten[:4])
         msg = f"离家巡检发现尚未关闭：{names}"
-        self.store.push_alert("离家防呆提醒", msg, severity="warning", source="vision")
         self.store.update_vision(last_summary=msg, last_event_ts=time.time())
-        if self.tts is not None:
-            self.tts.speak(msg, priority="alert")
+        if self.dispatcher is not None:
+            self.dispatcher.dispatch(
+                "leave_audit",
+                "leave_audit",
+                "warning",
+                "离家防呆提醒",
+                msg,
+                speech=msg,
+                arming_mode=self._current_arming_mode(),
+            )
+        else:
+            self.store.push_alert("离家防呆提醒", msg, severity="warning", source="vision")
+            if self.tts is not None:
+                self.tts.speak(msg, priority="alert")
         return forgotten
 
     # ---------------- Camera Lifecycle (AX_POOL Safe) ----------------
@@ -162,6 +263,8 @@ class VisionPipeline:
             self._latest_frame = None
             self._prev_motion_gray = None
             self._fps = 0.0
+        self.frame_ring.clear()
+        self.motion.reset()
         mode = "privacy" if self.store.snapshot()["privacy_mode"] else "idle"
         self.store.update_vision(active=False, mode=mode, fps=0.0, detections=[])
 
@@ -169,8 +272,91 @@ class VisionPipeline:
         with self._cam_lock:
             return self._latest_frame
 
-    def capture_jpeg_bytes(self) -> bytes | None:
-        """Encode current camera frame to JPEG for L2 VLM or multimodal voice query."""
+    def _encode_frame_jpeg(
+        self,
+        frame: Any,
+        max_width: int,
+        quality: int,
+        apply_masks: bool,
+    ) -> bytes | None:
+        if frame is None:
+            return None
+        masks = self.privacy_masks if apply_masks else []
+        # Pillow path (host tests / preview shim)
+        if hasattr(frame, "size") and hasattr(frame, "mode") and hasattr(frame, "save"):
+            try:
+                img = frame.copy() if hasattr(frame, "copy") else frame
+                if getattr(img, "mode", "") != "RGB":
+                    img = img.convert("RGB")
+                w, h = img.size
+                if w > max_width:
+                    nh = max(1, int(h * max_width / float(w)))
+                    img = img.resize((max_width, nh))
+                if masks:
+                    apply_privacy_masks(img, masks)
+                buf = io.BytesIO()
+                img.save(buf, format="JPEG", quality=quality)
+                return buf.getvalue()
+            except Exception as exc:
+                logger.warning("Failed to encode PIL frame JPEG: %s", exc)
+                return None
+
+        # maix.image.Image / mock frame path
+        try:
+            img = frame
+            width_val: int | None = None
+            height_val: int | None = None
+            w_attr = getattr(frame, "width", None)
+            h_attr = getattr(frame, "height", None)
+            try:
+                width_val = int(w_attr() if callable(w_attr) else w_attr)
+                height_val = int(h_attr() if callable(h_attr) else h_attr)
+            except Exception:
+                width_val = None
+                height_val = None
+            need_resize = width_val is not None and width_val > max_width and hasattr(frame, "resize")
+            need_copy_for_mask = bool(masks) and hasattr(frame, "resize")
+            if need_resize or need_copy_for_mask:
+                if width_val and height_val:
+                    if width_val > max_width:
+                        tw = max_width
+                        th = max(1, int(height_val * max_width / float(width_val)))
+                    else:
+                        tw, th = width_val, height_val
+                    try:
+                        img = frame.resize(tw, th)
+                    except Exception:
+                        img = frame
+            if masks:
+                apply_privacy_masks(img, masks)
+            to_jpeg = getattr(img, "to_jpeg", None)
+            if not callable(to_jpeg):
+                to_bytes = getattr(img, "to_bytes", None)
+                if callable(to_bytes):
+                    raw = to_bytes()
+                    return bytes(raw) if isinstance(raw, (bytes, bytearray)) else None
+                return None
+            try:
+                encoded = to_jpeg(quality=quality)
+            except TypeError:
+                encoded = to_jpeg(quality)
+            if isinstance(encoded, (bytes, bytearray)):
+                return bytes(encoded)
+            to_bytes = getattr(encoded, "to_bytes", None)
+            if callable(to_bytes):
+                return bytes(to_bytes())
+            return None
+        except Exception as exc:
+            logger.warning("Failed to encode frame JPEG: %s", exc)
+            return None
+
+    def capture_sanitized_jpeg(
+        self,
+        max_width: int | None = None,
+        quality: int | None = None,
+        apply_masks: bool = True,
+    ) -> bytes | None:
+        """Return a resized, privacy-masked in-memory JPEG, or None in privacy mode."""
         if self.store.snapshot()["privacy_mode"]:
             return None
         with self._cam_lock:
@@ -180,13 +366,15 @@ class VisionPipeline:
                     frame = self._cam.read()
                 except Exception:
                     return None
-            if frame is None:
-                return None
-            try:
-                return bytes(frame.to_jpeg(quality=80).to_bytes())
-            except Exception as exc:
-                logger.warning("Failed to encode frame JPEG: %s", exc)
-                return None
+        if frame is None:
+            return None
+        mw = self.frame_max_width if max_width is None else max(16, int(max_width))
+        q = self.frame_jpeg_quality if quality is None else max(1, min(95, int(quality)))
+        return self._encode_frame_jpeg(frame, mw, q, apply_masks)
+
+    def capture_jpeg_bytes(self) -> bytes | None:
+        """Backward-compatible sanitized JPEG capture for L2 VLM / voice query."""
+        return self.capture_sanitized_jpeg()
 
     # ---------------- L1 -> L2 -> L3 Execution ----------------
     def _detect_frame(self, frame: Any) -> list[Detection]:
@@ -216,85 +404,363 @@ class VisionPipeline:
                 return []
         return []
 
-    def trigger_manual_review(self) -> None:
-        """Allow user on Vision tab to request an on-demand VLM living-room summary."""
-        if self.store.snapshot()["privacy_mode"]:
-            self.store.push_alert("隐私模式中", "请先关闭隐私模式再进行画面复核", severity="warning", source="vision")
+    # ---------------- Bounded Priority VLM Queue ----------------
+    def _ensure_worker(self) -> None:
+        if self._vlm_worker is not None and self._vlm_worker.is_alive():
             return
-        threading.Thread(
-            target=self._run_manual_review,
-            name="pinea-vlm-manual",
+        self._worker_stop.clear()
+        self._vlm_worker = threading.Thread(
+            target=self._vlm_worker_loop,
+            name="pinea-vlm-worker",
             daemon=True,
-        ).start()
-
-    def _run_manual_review(self) -> None:
-        jpeg = self.capture_jpeg_bytes()
-        decision = self.vlm.verify_frame(
-            jpeg_bytes=jpeg,
-            prompt="请简要描述当前客厅画面状态（是否有人、宠物或异常情况），返回 JSON。",
-            context={"room": "客厅"},
-            fallback_speech="当前未配置云端 VLM，仅启用本地检测",
         )
-        self.store.update_vision(
-            last_summary=decision.summary,
-            last_event_ts=time.time(),
-            vlm_calls_today=self.vlm.calls_today(),
-        )
-        self.store.push_alert("客厅画面复核", decision.summary, severity="info", source="vision")
+        self._vlm_worker.start()
 
-    def _handle_trigger(self, trig: RuleTrigger) -> None:
-        speech = trig.speech
-        summary = trig.reason
+    def submit_task(
+        self,
+        task_type: str,
+        prompt: str,
+        context: dict[str, Any] | None = None,
+        *,
+        dedup_key: str | None = None,
+        arming_mode: str | None = None,
+        priority: int | None = None,
+        title: str = "",
+        fallback_speech: str = "",
+        extra: dict[str, Any] | None = None,
+    ) -> str:
+        """Enqueue an async VLM task; returns queued|duplicate|privacy|queue_full."""
+        task: dict[str, Any] = {
+            "task_type": task_type,
+            "priority": int(priority if priority is not None else TASK_PRIORITIES.get(task_type, 1)),
+            "prompt": prompt,
+            "context": dict(context or {}),
+            "dedup_key": dedup_key,
+            "arming_mode": arming_mode or self._current_arming_mode(),
+            "title": title,
+            "fallback_speech": fallback_speech,
+        }
+        if extra:
+            task.update(extra)
+        return self._submit_vlm_task(task)
 
-        if trig.require_vlm:
-            jpeg = self.capture_jpeg_bytes()
-            decision = self.vlm.verify_frame(
-                jpeg_bytes=jpeg,
-                prompt=trig.vlm_prompt or trig.reason,
-                context={"rule": trig.rule_id, "title": trig.title},
-                fallback_speech=trig.speech,
+    def _submit_vlm_task(self, task: dict[str, Any]) -> str:
+        if self.store.snapshot()["privacy_mode"]:
+            return "privacy"
+        key = task.get("dedup_key")
+        if key:
+            with self._dedup_lock:
+                if key in self._inflight_keys:
+                    return "duplicate"
+                self._inflight_keys.add(key)
+        with self._vlm_seq_lock:
+            self._vlm_seq += 1
+            seq = self._vlm_seq
+        priority = int(task.get("priority", TASK_PRIORITIES.get(str(task.get("task_type", "")), 1)))
+        self._ensure_worker()
+        try:
+            self._vlm_queue.put_nowait((priority, seq, task))
+        except queue.Full:
+            if key:
+                with self._dedup_lock:
+                    self._inflight_keys.discard(key)
+            logger.warning("VLM queue full; dropping task type=%s", task.get("task_type"))
+            return "queue_full"
+        return "queued"
+
+    def _vlm_worker_loop(self) -> None:
+        while not self._worker_stop.is_set():
+            try:
+                _priority, _seq, task = self._vlm_queue.get(timeout=0.2)
+            except queue.Empty:
+                continue
+            if task is None:
+                self._vlm_queue.task_done()
+                break
+            key = task.get("dedup_key")
+            try:
+                if self.store.snapshot()["privacy_mode"]:
+                    continue
+                self._process_vlm_task(task)
+            except Exception:
+                logger.exception("VLM worker task failed")
+            finally:
+                if key:
+                    with self._dedup_lock:
+                        self._inflight_keys.discard(key)
+                self._vlm_queue.task_done()
+
+    def _process_vlm_task(self, task: dict[str, Any]) -> None:
+        if self.store.snapshot()["privacy_mode"]:
+            return
+        task_type = str(task.get("task_type", "alert_verify"))
+        priority = int(task.get("priority", TASK_PRIORITIES.get(task_type, 1)))
+        arming_mode = str(task.get("arming_mode") or self._current_arming_mode())
+        prompt = str(task.get("prompt", ""))
+        context = task.get("context") if isinstance(task.get("context"), dict) else None
+        fallback_speech = str(task.get("fallback_speech", ""))
+
+        max_frames = int(self.vlm.capabilities.get("max_frames", 3) or 3)
+        frames = self.frame_ring.snapshot_frames(max_count=max_frames, now=time.time())
+        if not frames:
+            jpeg = self.capture_sanitized_jpeg(apply_masks=True)
+            if jpeg:
+                frames = [("live", jpeg)]
+
+        allowed, reason = is_cloud_upload_allowed(self.vlm.api_base, self.cfg, arming_mode, task_type)
+        if not allowed:
+            decision = VLMDecision(
+                confirmed=False,
+                summary="出网策略已拦截画面上传，保持本地规则处理",
+                speech=fallback_speech,
+                degraded=True,
+                reason=reason,
             )
-            self.store.update_vision(vlm_calls_today=self.vlm.calls_today())
+        else:
+            decision = self.vlm.analyze_scene(
+                frames,
+                prompt,
+                context,
+                task_type=task_type,
+                priority=priority,
+                arming_mode=arming_mode,
+                fallback_speech=fallback_speech,
+            )
+        # Drop temporary frame copies promptly after the async call completes.
+        frames = []
+
+        self.store.update_vision(vlm_calls_today=self.vlm.calls_today())
+        if task_type in ("qa", "manual", "manual_review"):
+            self._finalize_qa(task, decision, arming_mode)
+        elif task_type == "alert_verify":
+            trig = task.get("trig")
+            if not isinstance(trig, RuleTrigger):
+                return
             if not decision.degraded and not decision.confirmed:
                 self.store.update_vision(
                     last_summary=f"VLM 复核排除: {decision.summary}",
+                    last_vlm_summary=decision.summary,
                     last_event_ts=time.time(),
                 )
                 return
             if not decision.degraded:
                 summary = decision.summary
                 speech = decision.speech or trig.speech
+            else:
+                summary = trig.reason
+                speech = trig.speech
+            self._finalize_trigger(
+                trig,
+                summary,
+                speech,
+                vlm_used=not decision.degraded,
+                vlm_confirmed=decision.confirmed,
+                degraded=decision.degraded,
+            )
+        else:
+            self._finalize_background(task_type, task, decision, arming_mode)
 
-        self.store.update_vision(last_summary=summary, last_event_ts=time.time())
-        self.store.push_alert(trig.title, summary, severity=trig.severity, source="vision")
-        self.bus.publish("vision.rule_triggered", {"rule_id": trig.rule_id, "summary": summary})
+    def _finalize_qa(self, task: dict[str, Any], decision: VLMDecision, arming_mode: str) -> None:
+        now = time.time()
+        self.store.update_vision(
+            last_summary=decision.summary,
+            last_vlm_summary=decision.summary,
+            last_event_ts=now,
+            vlm_calls_today=self.vlm.calls_today(),
+        )
+        title = str(task.get("title") or "客厅画面复核")
+        rule_id = str(task.get("rule_id") or "manual_review")
+        if self.dispatcher is not None:
+            self.dispatcher.dispatch(
+                "qa",
+                rule_id,
+                "info",
+                title,
+                decision.summary,
+                speech=decision.speech,
+                arming_mode=arming_mode,
+                vlm_used=not decision.degraded,
+                vlm_confirmed=decision.confirmed,
+                degraded=decision.degraded,
+            )
+        else:
+            self.store.push_alert(title, decision.summary, severity="info", source="vision")
 
+    def _finalize_background(
+        self,
+        task_type: str,
+        task: dict[str, Any],
+        decision: VLMDecision,
+        arming_mode: str,
+    ) -> None:
+        now = time.time()
+        self.store.update_vision(
+            last_summary=decision.summary,
+            last_vlm_summary=decision.summary,
+            last_event_ts=now,
+            vlm_calls_today=self.vlm.calls_today(),
+        )
+        title = str(task.get("title") or ("画面变化摘要" if task_type == "change_digest" else "空间巡检摘要"))
+        if self.dispatcher is not None:
+            self.dispatcher.dispatch(
+                task_type,
+                str(task.get("rule_id") or ""),
+                "info",
+                title,
+                decision.summary,
+                speech=decision.speech,
+                arming_mode=arming_mode,
+                vlm_used=not decision.degraded,
+                vlm_confirmed=decision.confirmed,
+                degraded=decision.degraded,
+            )
+
+    def _finalize_trigger(
+        self,
+        trig: RuleTrigger,
+        summary: str,
+        speech: str,
+        *,
+        vlm_used: bool,
+        vlm_confirmed: bool,
+        degraded: bool,
+    ) -> None:
+        now = time.time()
+        updates: dict[str, Any] = {
+            "last_summary": summary,
+            "last_event_ts": now,
+            "vlm_calls_today": self.vlm.calls_today(),
+        }
+        if vlm_used:
+            updates["last_vlm_summary"] = summary
+        self.store.update_vision(**updates)
+        arming_mode = self._current_arming_mode()
+        if self.dispatcher is not None:
+            self.dispatcher.dispatch(
+                "rule_trigger",
+                trig.rule_id,
+                trig.severity,
+                trig.title,
+                summary,
+                speech=speech,
+                arming_mode=arming_mode,
+                vlm_used=vlm_used,
+                vlm_confirmed=vlm_confirmed,
+                degraded=degraded,
+            )
+        else:
+            self.store.push_alert(trig.title, summary, severity=trig.severity, source="vision")
+            if speech and self.tts is not None:
+                priority = "alert" if trig.severity in ("warning", "alert") else "normal"
+                self.tts.speak(speech, priority=priority)
+        self.bus.publish(
+            "vision.rule_triggered",
+            {
+                "rule_id": trig.rule_id,
+                "summary": summary,
+                "vlm_used": vlm_used,
+                "vlm_confirmed": vlm_confirmed,
+                "degraded": degraded,
+            },
+        )
         if trig.scene_id:
             self.tools.execute("ha_trigger_scene", {"scene_id": trig.scene_id})
         if trig.rule_id == "welcome_home":
             self.store.set_screen_awake(True)
-        if speech and self.tts is not None:
-            priority = "alert" if trig.severity in ("warning", "alert") else "normal"
-            self.tts.speak(speech, priority=priority)
+
+    def trigger_manual_review(self) -> None:
+        """Allow user on Vision tab to request an on-demand VLM living-room summary."""
+        if self.store.snapshot()["privacy_mode"]:
+            self.store.push_alert("隐私模式中", "请先关闭隐私模式再进行画面复核", severity="warning", source="vision")
+            return
+        status = self.submit_task(
+            "qa",
+            "请简要描述当前客厅画面状态（是否有人、宠物或异常情况），返回 JSON。",
+            {"room": "客厅"},
+            dedup_key="qa:manual_review",
+            priority=0,
+            title="客厅画面复核",
+            fallback_speech="当前未配置云端 VLM，仅启用本地检测",
+        )
+        if status == "queue_full":
+            self.store.push_alert("复核排队已满", "当前视觉复核队列繁忙，请稍后重试", severity="warning", source="vision")
+
+    def _run_manual_review(self) -> None:
+        self._process_vlm_task(
+            {
+                "task_type": "qa",
+                "priority": 0,
+                "prompt": "请简要描述当前客厅画面状态（是否有人、宠物或异常情况），返回 JSON。",
+                "context": {"room": "客厅"},
+                "arming_mode": self._current_arming_mode(),
+                "title": "客厅画面复核",
+                "fallback_speech": "当前未配置云端 VLM，仅启用本地检测",
+            }
+        )
+
+    def _handle_trigger(self, trig: RuleTrigger) -> None:
+        if trig.require_vlm:
+            status = self.submit_task(
+                "alert_verify",
+                trig.vlm_prompt or trig.reason,
+                {"rule": trig.rule_id, "title": trig.title},
+                dedup_key=f"alert_verify:{trig.rule_id}",
+                priority=1,
+                title=trig.title,
+                fallback_speech=trig.speech,
+                extra={"trig": trig, "rule_id": trig.rule_id},
+            )
+            if status == "queue_full":
+                # Never lose a safety alert because the async VLM queue is saturated.
+                self._finalize_trigger(
+                    trig,
+                    trig.reason,
+                    trig.speech,
+                    vlm_used=False,
+                    vlm_confirmed=False,
+                    degraded=True,
+                )
+            return
+        self._finalize_trigger(
+            trig,
+            trig.reason,
+            trig.speech,
+            vlm_used=False,
+            vlm_confirmed=False,
+            degraded=False,
+        )
 
     # ---------------- Worker Loop ----------------
     def start(self) -> None:
         if self._thread and self._thread.is_alive():
+            self._ensure_worker()
             return
         self._stop.clear()
         self._thread = threading.Thread(target=self._loop, name="pinea-vision", daemon=True)
         self._thread.start()
+        self._ensure_worker()
 
     def stop(self) -> None:
         self._stop.set()
+        self._worker_stop.set()
+        try:
+            self._vlm_queue.put_nowait((-1, 0, None))
+        except queue.Full:
+            pass
         if self._thread and self._thread.is_alive():
             self._thread.join(timeout=2.5)
+        if self._vlm_worker and self._vlm_worker.is_alive():
+            self._vlm_worker.join(timeout=3.0)
         self.close_camera()
+        self.frame_ring.clear()
+        with self._dedup_lock:
+            self._inflight_keys.clear()
 
     def _loop(self) -> None:
         while not self._stop.is_set():
             snap = self.store.snapshot()
             if snap["privacy_mode"]:
+                self.frame_ring.clear()
                 if self._cam is not None:
                     self.close_camera()
                 self._stop.wait(0.25)
@@ -329,6 +795,23 @@ class VisionPipeline:
             person_present = any(d.label.lower() == "person" for d in detections)
             pet_present = any(d.label.lower() in ("cat", "dog", "pet") for d in detections)
 
+            motion_score = 0.0
+            mean_luma = 0.0
+            luma_delta = 0.0
+            motion_triggered = False
+            motion_settled = False
+            if self.motion_enabled:
+                try:
+                    grid = extract_gray_grid(frame, self.motion.grid_size)
+                    mres = self.motion.analyze_gray_grid(grid, now=now)
+                    motion_score = mres.score
+                    mean_luma = mres.mean_luma
+                    luma_delta = mres.luma_delta
+                    motion_triggered = mres.triggered
+                    motion_settled = mres.settled
+                except Exception as exc:
+                    logger.debug("Motion analysis failed: %s", exc)
+
             if person_present and self.cfg.get("device", {}).get("auto_wake_on_presence", True):
                 if not snap["screen_awake"]:
                     self.store.set_screen_awake(True)
@@ -339,11 +822,25 @@ class VisionPipeline:
                 fps=round(self._fps, 1),
                 person_present=person_present,
                 pet_present=pet_present,
+                motion_score=motion_score,
+                mean_luma=mean_luma,
+                luma_delta=luma_delta,
+                motion_triggered=motion_triggered,
+                motion_settled=motion_settled,
+                arming_mode=self._current_arming_mode(),
                 detections=[
                     {"label": d.label, "confidence": round(d.confidence, 2), "bbox": d.bbox}
                     for d in detections
                 ],
             )
+
+            # Maintain in-memory keyframe ring (throttled, never written to disk).
+            push_interval = 0.2 if motion_triggered else 0.5
+            if now - self._last_ring_push_ts >= push_interval:
+                jpeg = self.capture_sanitized_jpeg(apply_masks=True)
+                if jpeg:
+                    self.frame_ring.push(jpeg, tag=f"t{int(now * 1000)}", ts=now)
+                self._last_ring_push_ts = now
 
             triggers = self.rules.evaluate(detections, now=time.monotonic())
             for trig in triggers:
@@ -352,3 +849,33 @@ class VisionPipeline:
             throttled = bool(snap["health"].get("throttled", False))
             target_fps = 1 if throttled else (self.active_fps if (person_present or pet_present) else self.idle_fps)
             self._stop.wait(max(0.05, 1.0 / max(1, target_fps)))
+
+    def context_snapshot(self) -> dict[str, Any]:
+        """Return runtime vision context for Web API and diagnostics."""
+        snap = self.store.snapshot()
+        vis = snap.get("vision_status", {})
+        arming = self._current_arming_mode()
+        return {
+            "privacy_mode": bool(snap.get("privacy_mode", False)),
+            "arming_mode": arming,
+            "active": bool(vis.get("active", False)),
+            "mode": str(vis.get("mode", "init")),
+            "fps": float(vis.get("fps", 0.0) or 0.0),
+            "person_present": bool(vis.get("person_present", False)),
+            "pet_present": bool(vis.get("pet_present", False)),
+            "motion_score": float(vis.get("motion_score", 0.0) or 0.0),
+            "mean_luma": float(vis.get("mean_luma", 0.0) or 0.0),
+            "luma_delta": float(vis.get("luma_delta", 0.0) or 0.0),
+            "motion_triggered": bool(vis.get("motion_triggered", False)),
+            "motion_settled": bool(vis.get("motion_settled", False)),
+            "last_summary": str(vis.get("last_summary", "")),
+            "last_vlm_summary": str(vis.get("last_vlm_summary") or vis.get("last_summary", "")),
+            "last_event_ts": float(vis.get("last_event_ts", 0.0) or 0.0),
+            "frame_ring": self.frame_ring.stats(),
+            "vlm_calls_today": self.vlm.calls_today(),
+            "vlm_budget": self.vlm.daily_budget,
+            "budget_remaining": self.vlm.budget_remaining(),
+            "budget_reserve_pct": self.vlm.budget_reserve_pct,
+            "rules": dict(vis.get("rules", {})),
+            "privacy_masks": [list(m) for m in self.privacy_masks],
+        }

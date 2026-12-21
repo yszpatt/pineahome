@@ -13,7 +13,8 @@ APP_ROOT = Path(__file__).resolve().parent
 if str(APP_ROOT) not in sys.path:
     sys.path.insert(0, str(APP_ROOT))
 
-from config import load_config
+from config import VALID_ARMING_MODES, load_config
+from core.alert_dispatcher import AlertDispatcher
 from core.event_bus import EventBus
 from core.state_store import StateStore
 from core.watchdog import SystemWatchdog
@@ -51,6 +52,7 @@ from ui.theme import (
     load_fonts,
 )
 from ui.theme import FONT_SM
+from vision.event_store import VisionEventStore
 from vision.pipeline import VisionPipeline
 from vision.rules import SpatialRuleEngine
 from vision.vlm_client import VLMClient
@@ -205,10 +207,49 @@ class PineaHomeController:
         self.tools = HAToolExecutor(self.ha, self.store, cfg, self.bus, fill_light=self.fill_light)
         self.rules = SpatialRuleEngine(cfg)
         self.vlm = VLMClient(cfg)
+
+        v_cfg = cfg.get("vision", {})
+        storage_cfg = v_cfg.get("storage", {}) if isinstance(v_cfg, dict) else {}
+        db_path = str(storage_cfg.get("db_path", "data/events.db") or "data/events.db")
+        if db_path != ":memory:":
+            db_file = Path(db_path)
+            if not db_file.is_absolute():
+                db_file = self.base_dir / db_file
+            db_path = str(db_file)
+        self.event_store = VisionEventStore(
+            db_path=db_path,
+            max_events=int(storage_cfg.get("max_events", 500) or 500),
+            retention_days=int(storage_cfg.get("retention_days", 7) if storage_cfg.get("retention_days") is not None else 7),
+        )
+
         self.tts = TTSRouter(cfg, self.ha, self.audio, self.store, self.bus)
-        self.vision = VisionPipeline(cfg, self.rules, self.vlm, self.tools, self.tts, self.store, self.bus)
+        self.dispatcher = AlertDispatcher(
+            self.store,
+            event_store=self.event_store,
+            tts_router=self.tts,
+            ha_client=self.ha,
+            cfg_getter=lambda: self.cfg,
+        )
+        self.vision = VisionPipeline(
+            cfg,
+            self.rules,
+            self.vlm,
+            self.tools,
+            self.tts,
+            self.store,
+            self.bus,
+            event_store=self.event_store,
+            alert_dispatcher=self.dispatcher,
+        )
         self.asr = SenseVoiceASRClient(cfg)
-        self.agent = VoiceIntentAgent(cfg, self.tools, self.store, vision_pipeline=self.vision)
+        self.agent = VoiceIntentAgent(
+            cfg,
+            self.tools,
+            self.store,
+            vision_pipeline=self.vision,
+            event_store=self.event_store,
+            vlm_client=self.vlm,
+        )
         self.wake_listener = WakeWordListener(cfg, on_wake=self._on_wake_word)
         self.watchdog = SystemWatchdog(cfg, self.store, self.bus, vlm_client=self.vlm)
 
@@ -221,6 +262,32 @@ class PineaHomeController:
         self.last_interaction_ts = pytime.monotonic()
 
         self.bus.subscribe("device.privacy_changed", self._on_privacy_changed)
+        self.bus.subscribe("scene.triggered", self._on_scene_triggered_arming)
+
+    def _on_scene_triggered_arming(self, event: Any) -> None:
+        scene_id = str(event.payload.get("scene_id") or "")
+        scene_map = self.cfg.get("vision", {}).get("monitor", {}).get("scene_arming_map", {})
+        if isinstance(scene_map, dict) and scene_id in scene_map:
+            mode = str(scene_map.get(scene_id) or "").strip().lower()
+            if mode in VALID_ARMING_MODES:
+                self.set_arming_mode(mode)
+
+    def set_arming_mode(self, mode: str) -> str:
+        """Validate and hot-switch vision arming mode (home / away / night)."""
+        normalized = str(mode or "").strip().lower()
+        if normalized not in VALID_ARMING_MODES:
+            raise ValueError(f"arming_mode must be one of {sorted(VALID_ARMING_MODES)}")
+        self.cfg.setdefault("vision", {}).setdefault("monitor", {})["arming_mode"] = normalized
+        self.store.update_vision(arming_mode=normalized)
+        self.bus.publish("vision.arming_changed", {"arming_mode": normalized})
+        return normalized
+
+    def close(self) -> None:
+        """Gracefully release event store resources on shutdown."""
+        try:
+            self.event_store.close()
+        except Exception:
+            pass
 
     def _reconnect_ha(self) -> None:
         self.ha.stop()
@@ -300,6 +367,12 @@ class PineaHomeController:
             self.rules.apply_config(new_cfg)
             self.vision.apply_config(new_cfg)
             self.watchdog.apply_config(new_cfg, vlm_client=self.vlm)
+            storage_cfg = new_cfg.get("vision", {}).get("storage", {})
+            if isinstance(storage_cfg, dict):
+                self.event_store.apply_config(
+                    max_events=int(storage_cfg.get("max_events", 500) or 500),
+                    retention_days=int(storage_cfg.get("retention_days", 7) if storage_cfg.get("retention_days") is not None else 7),
+                )
 
             applied = [
                 "device",
@@ -309,6 +382,7 @@ class PineaHomeController:
                 "tts",
                 "ai",
                 "vision",
+                "alerts",
                 "watchdog",
                 "rooms_scenes",
             ]
@@ -450,6 +524,12 @@ class PineaHomeController:
             new_state = not self.rules.is_rule_enabled(rid)
             self.rules.set_rule_enabled(rid, new_state)
             self.store.set_rule_enabled(rid, new_state)
+            return
+        if action == "set_arming_mode":
+            try:
+                self.set_arming_mode(str(payload))
+            except ValueError:
+                pass
             return
         if action == "set_fill_light":
             self.tools.execute("device_set_fill_light", {"duty": int(payload)})
@@ -613,6 +693,7 @@ def run_app() -> None:
         func_key.stop()
         ctrl.watchdog.stop()
         ctrl.vision.stop()
+        ctrl.close()
         ctrl.ha.stop()
         ctrl.fill_light.cleanup()
         ctrl.state_led.cleanup()

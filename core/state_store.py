@@ -37,8 +37,18 @@ class StateStore:
             "fps": 0.0,
             "person_present": False,
             "pet_present": False,
+            "motion_score": 0.0,
+            "mean_luma": 0.0,
+            "luma_delta": 0.0,
+            "motion_triggered": False,
+            "motion_settled": False,
+            "arming_mode": str(
+                (cfg.get("vision", {}).get("monitor", {}) or {}).get("arming_mode", "home")
+                or "home"
+            ).strip().lower(),
             "detections": [],
             "last_summary": "等待客厅画面检测...",
+            "last_vlm_summary": "",
             "last_event_ts": 0.0,
             "rules": {
                 rid: bool(rcfg.get("enabled", False))
@@ -194,6 +204,10 @@ class StateStore:
                 rid: bool(rcfg.get("enabled", False))
                 for rid, rcfg in vision_rules.items()
             }
+            monitor_cfg = cfg.get("vision", {}).get("monitor", {})
+            arming = str((monitor_cfg or {}).get("arming_mode", "home") or "home").strip().lower()
+            if arming in ("home", "away", "night"):
+                self.vision_status["arming_mode"] = arming
             if room_ids and self.selected_room not in room_ids:
                 default_rid = str(dev_cfg.get("default_room", "")).strip()
                 self.selected_room = default_rid if default_rid in room_ids else room_ids[0]

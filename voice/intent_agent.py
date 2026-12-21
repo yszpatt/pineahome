@@ -10,6 +10,7 @@ import requests
 from core.modelbest_auth import load_modelbest_signer, post_chat_completions
 from core.state_store import StateStore
 from ha.tools import HAToolExecutor, TOOL_SCHEMAS
+from vision.vlm_client import is_cloud_upload_allowed
 
 logger = logging.getLogger(__name__)
 
@@ -36,11 +37,15 @@ class VoiceIntentAgent:
         vision_pipeline: Any = None,
         session: requests.Session | None = None,
         device_signer: Any = None,
+        event_store: Any = None,
+        vlm_client: Any = None,
     ) -> None:
         self.cfg = cfg
         self.tools = ha_tools
         self.store = state_store
         self.vision = vision_pipeline
+        self.event_store = event_store
+        self.vlm_client = vlm_client
         self.session = session or requests.Session()
 
         ai_cfg = cfg.get("ai", {})
@@ -308,18 +313,49 @@ class VoiceIntentAgent:
         scenes_ctx = [{"id": s["id"], "name": s["name"]} for s in self.cfg.get("scenes", [])]
 
         user_content: Any = query
+        arming_mode = str(
+            (snap.get("vision_status") or {}).get("arming_mode")
+            or (self.cfg.get("vision", {}).get("monitor", {}) or {}).get("arming_mode", "home")
+            or "home"
+        ).strip().lower()
+        image_policy_note = ""
         if (
             self.vision is not None
             and not snap["privacy_mode"]
             and any(k in query for k in VISUAL_KEYWORDS)
         ):
-            jpeg = self.vision.capture_jpeg_bytes()
-            if jpeg:
-                b64 = base64.b64encode(jpeg).decode("ascii")
-                user_content = [
-                    {"type": "text", "text": query},
-                    {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}},
-                ]
+            allowed, block_reason = is_cloud_upload_allowed(
+                self.api_base, self.cfg, arming_mode, "qa"
+            )
+            budget_ok = True
+            if allowed and self.vlm_client is not None:
+                try:
+                    if self.vlm_client.calls_today() >= self.vlm_client.daily_budget:
+                        budget_ok = False
+                except Exception:
+                    budget_ok = True
+            if not allowed or not budget_ok:
+                image_policy_note = (
+                    "\n当前出网策略或预算限制已禁止上传摄像头图像，请仅依据文字状态与近期事件回答，不要猜测画面。"
+                )
+            else:
+                jpeg = self.vision.capture_jpeg_bytes()
+                if jpeg:
+                    b64 = base64.b64encode(jpeg).decode("ascii")
+                    user_content = [
+                        {"type": "text", "text": query},
+                        {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}},
+                    ]
+
+        timeline_lines: list[str] = []
+        if self.event_store is not None:
+            try:
+                timeline_lines = self.event_store.recent_text_timeline(limit=6, max_age_s=1800.0)
+            except Exception:
+                timeline_lines = []
+        timeline_text = ""
+        if timeline_lines:
+            timeline_text = "\n近期视觉事件时间线:\n" + "\n".join(timeline_lines)
 
         messages: list[dict[str, Any]] = [
             {
@@ -329,6 +365,7 @@ class VoiceIntentAgent:
                     "并用简洁友好的中文回复（不超过40字）。\n"
                     f"房间与设备列表: {json.dumps(rooms_ctx, ensure_ascii=False)}\n"
                     f"可用场景: {json.dumps(scenes_ctx, ensure_ascii=False)}"
+                    f"{timeline_text}{image_policy_note}"
                 ),
             },
             {"role": "user", "content": user_content},
