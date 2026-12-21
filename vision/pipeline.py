@@ -634,7 +634,8 @@ class VisionPipeline:
             frames = []
             return
 
-        allowed, reason = is_cloud_upload_allowed(self.vlm.api_base, self.cfg, arming_mode, task_type)
+        policy_base = getattr(self.vlm, "policy_url", "") or getattr(self.vlm, "api_base", "")
+        allowed, reason = is_cloud_upload_allowed(policy_base, self.cfg, arming_mode, task_type)
         if not allowed:
             decision = VLMDecision(
                 confirmed=False,

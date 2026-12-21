@@ -13,7 +13,11 @@ from vision.vlm_client import VLMClient, is_cloud_upload_allowed
 
 class VisionRulesAndVLMTests(unittest.TestCase):
     def setUp(self) -> None:
-        self.cfg = load_config(APP_DIR, include_local=False)
+        # Existing tests in this file exercise the HTTP chat_completions compatibility path.
+        self.cfg = deep_merge(
+            load_config(APP_DIR, picoclaw_dir=None, modelbest_dir=None, include_local=False),
+            {"ai": {"protocol": "chat_completions"}},
+        )
 
     def test_welcome_home_triggers_after_absence_and_respects_cooldown(self) -> None:
         engine = SpatialRuleEngine(self.cfg)

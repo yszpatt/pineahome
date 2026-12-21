@@ -159,7 +159,14 @@ class ConfigTests(unittest.TestCase):
                 encoding="utf-8",
             )
 
-            cfg = load_config(APP_DIR, picoclaw_dir=pico_dir, modelbest_dir=None, include_local=False)
+            root = tmp_dir / "cfgroot"
+            root.mkdir()
+            base_yaml = yaml.safe_load((APP_DIR / "config.yaml").read_text(encoding="utf-8"))
+            (root / "config.yaml").write_text(yaml.safe_dump(base_yaml), encoding="utf-8")
+            (root / "config.local.yaml").write_text(
+                yaml.safe_dump({"ai": {"protocol": "chat_completions"}}), encoding="utf-8"
+            )
+            cfg = load_config(root, picoclaw_dir=pico_dir, modelbest_dir=None)
             self.assertEqual(cfg["ai"]["api_base"], "https://api.modelbest.cn/v1")
             self.assertEqual(cfg["ai"]["model"], "MiniCPM-V-4.7-35B-A3B")
             self.assertEqual(cfg["ai"]["api_key"], "vlm-secret-key")
@@ -167,7 +174,7 @@ class ConfigTests(unittest.TestCase):
 
             # Explicit env override still takes precedence
             with patch.dict(os.environ, {"PINEA_VLM_API_KEY": "explicit-env-key"}):
-                cfg2 = load_config(APP_DIR, picoclaw_dir=pico_dir, modelbest_dir=None, include_local=False)
+                cfg2 = load_config(root, picoclaw_dir=pico_dir, modelbest_dir=None)
                 self.assertEqual(cfg2["ai"]["api_key"], "explicit-env-key")
 
     def test_deep_merge_does_not_mutate_inputs(self) -> None:
@@ -278,7 +285,14 @@ class ConfigTests(unittest.TestCase):
                 ),
                 encoding="utf-8",
             )
-            cfg = load_config(APP_DIR, picoclaw_dir=pico_dir, modelbest_dir=None, include_local=False)
+            root = tmp_dir / "cfgroot"
+            root.mkdir()
+            base_yaml = yaml.safe_load((APP_DIR / "config.yaml").read_text(encoding="utf-8"))
+            (root / "config.yaml").write_text(yaml.safe_dump(base_yaml), encoding="utf-8")
+            (root / "config.local.yaml").write_text(
+                yaml.safe_dump({"ai": {"protocol": "chat_completions"}}), encoding="utf-8"
+            )
+            cfg = load_config(root, picoclaw_dir=pico_dir, modelbest_dir=None)
             self.assertEqual(cfg["ai"]["model"], "MiniCPM-o-4.5")
             self.assertEqual(cfg["ai"]["api_key"], "omni-key")
 

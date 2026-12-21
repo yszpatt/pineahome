@@ -324,8 +324,13 @@ class VoiceIntentAgent:
             and not snap["privacy_mode"]
             and any(k in query for k in VISUAL_KEYWORDS)
         ):
+            policy_url = (
+                getattr(self.vlm_client, "policy_url", "")
+                if self.vlm_client is not None
+                else ""
+            ) or self.api_base
             allowed, block_reason = is_cloud_upload_allowed(
-                self.api_base, self.cfg, arming_mode, "qa"
+                policy_url, self.cfg, arming_mode, "qa"
             )
             budget_ok = True
             if allowed and self.vlm_client is not None:

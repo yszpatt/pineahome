@@ -97,14 +97,30 @@ class ModelBestDeviceSigner:
         return dict(signed.headers)
 
 
+_FALLBACK_MAP_APP_DIRS: tuple[Path, ...] = (
+    Path("/maixapp/modelbest/current/apps/map_omni_cam2"),
+    Path("/maixapp/modelbest/current/apps/map_vision_cam2"),
+    Path("/maixapp/apps/map_vision_cam2"),
+)
+
+
 def load_modelbest_signer(
     map_app_dir: Path | str | None = DEFAULT_MAP_APP_DIR,
 ) -> ModelBestDeviceSigner | None:
     """Load the board's ModelBest DeviceKey + bound sk-device key via on-device map_demos."""
     if map_app_dir is None:
         return None
-    app_path = Path(map_app_dir)
-    if not app_path.is_dir():
+    candidates: list[Path] = [Path(map_app_dir)]
+    candidates.extend(p for p in _FALLBACK_MAP_APP_DIRS if p not in candidates)
+    app_path: Path | None = None
+    for cand in candidates:
+        try:
+            if cand.is_dir() and (cand / "map_demos" / "config.py").is_file():
+                app_path = cand
+                break
+        except OSError:
+            continue
+    if app_path is None:
         return None
     try:
         app_str = str(app_path)

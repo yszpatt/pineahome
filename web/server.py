@@ -29,6 +29,7 @@ from core.watchdog import collect_system_health
 from vision.vlm_client import is_cloud_upload_allowed
 from web.diagnostics import (
     list_available_local_models,
+    probe_o5_realtime,
     test_asr_connection,
     test_ha_connection,
     test_llm_connection,
@@ -374,6 +375,7 @@ class _WebAdminHandler(BaseHTTPRequestHandler):
                     "/api/test/ha",
                     "/api/test/asr",
                     "/api/test/llm",
+                    "/api/test/realtime",
                     "/api/test/tts",
                     "/api/actions",
                 ):
@@ -387,6 +389,8 @@ class _WebAdminHandler(BaseHTTPRequestHandler):
                         status, payload = admin.handle_test_asr(body or {})
                     elif path == "/api/test/llm":
                         status, payload = admin.handle_test_llm(body or {})
+                    elif path == "/api/test/realtime":
+                        status, payload = admin.handle_test_realtime(body or {})
                     elif path == "/api/test/tts":
                         status, payload = admin.handle_test_tts(body or {})
                     else:
@@ -432,6 +436,7 @@ class WebAdminServer:
         picoclaw_dir: Path | str | None = DEFAULT_PICOCLAW_DIR,
         modelbest_dir: Path | str | None = DEFAULT_MODELBEST_CFG_DIR,
         diag_session: Any = None,
+        realtime_connect_fn: Any = None,
     ) -> None:
         self.controller = controller
         ctrl_base = getattr(controller, "base_dir", None) if controller is not None else None
@@ -439,6 +444,7 @@ class WebAdminServer:
         self.picoclaw_dir = picoclaw_dir
         self.modelbest_dir = modelbest_dir
         self.diag_session = diag_session
+        self.realtime_connect_fn = realtime_connect_fn
 
         if controller is not None:
             init_cfg = controller.cfg
@@ -567,6 +573,14 @@ class WebAdminServer:
                 },
                 "ai": {
                     "model": ctrl.vlm.model,
+                    "protocol": getattr(ctrl.vlm, "protocol", str(ai_cfg.get("protocol", "o5_realtime"))),
+                    "realtime_url": str(ai_cfg.get("realtime_url", "")),
+                    "realtime_enabled": bool((ai_cfg.get("realtime") or {}).get("enabled", True)) if isinstance(ai_cfg.get("realtime"), dict) else True,
+                    "realtime_state": (
+                        ctrl.get_realtime_state()
+                        if hasattr(ctrl, "get_realtime_state")
+                        else "idle"
+                    ),
                     "api_base": ctrl.vlm.api_base,
                     "configured": ctrl.vlm.configured,
                     "auth_mode": ctrl.vlm.auth_mode or ("bearer" if ctrl.vlm.api_key else "unconfigured"),
@@ -639,8 +653,15 @@ class WebAdminServer:
             },
             "ai": {
                 "model": ai_cfg.get("model", ""),
+                "protocol": ai_cfg.get("protocol", "o5_realtime"),
+                "realtime_url": ai_cfg.get("realtime_url", ""),
+                "realtime_enabled": bool(((ai_cfg.get("realtime") or {}).get("enabled", True))),
+                "realtime_state": "idle",
                 "api_base": ai_cfg.get("api_base", ""),
-                "configured": bool(ai_cfg.get("api_base") and (ai_cfg.get("api_key") or ai_cfg.get("auth_mode") == "modelbest_devsig")),
+                "configured": bool(
+                    (ai_cfg.get("realtime_url") or ai_cfg.get("api_base"))
+                    and (ai_cfg.get("api_key") or ai_cfg.get("auth_mode") == "modelbest_devsig")
+                ),
                 "auth_mode": ai_cfg.get("auth_mode", ""),
                 "account": ai_cfg.get("account", ""),
                 "calls_today": 0,
@@ -789,9 +810,46 @@ class WebAdminServer:
         )
         return HTTPStatus.OK, res
 
+    def _probe_o5_fields(self, body: dict[str, Any], ai_cfg: dict[str, Any]) -> dict[str, Any]:
+        rt_cfg = ai_cfg.get("realtime") if isinstance(ai_cfg.get("realtime"), dict) else {}
+        api_key = self._resolve_draft_secret(body, "api_key", "ai", "api_key", "clear_api_key")
+        signer = None
+        if self.controller is not None and not api_key:
+            signer = getattr(getattr(self.controller, "vlm", None), "device_signer", None)
+        return {
+            "realtime_url": str(body.get("realtime_url") or ai_cfg.get("realtime_url") or "").strip(),
+            "api_base": str(body.get("api_base") or ai_cfg.get("api_base") or "").strip(),
+            "model": str(body.get("model") or ai_cfg.get("model") or "minicpm-o5-realtime").strip(),
+            "api_key": api_key,
+            "auth_mode": str(ai_cfg.get("auth_mode", "") or "").strip(),
+            "device_signer": signer,
+            "timeout_s": float(body.get("timeout_s") or ai_cfg.get("timeout_s", 12.0) or 12.0),
+            "probe_vision": bool(body.get("probe_vision")),
+            "protocol_version": str(
+                body.get("protocol_version") or rt_cfg.get("protocol_version", "5") or "5"
+            ),
+            "omni_mode": str(body.get("omni_mode") or rt_cfg.get("omni_mode", "video") or "video"),
+            "voice": str(body.get("voice") or rt_cfg.get("voice", "") or ""),
+            "connect_fn": self.realtime_connect_fn,
+        }
+
+    def handle_test_realtime(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        cfg = self.get_effective_config()
+        ai_cfg = cfg.get("ai", {}) if isinstance(cfg, dict) else {}
+        fields = self._probe_o5_fields(body, ai_cfg)
+        res = probe_o5_realtime(**fields)
+        return HTTPStatus.OK, res
+
     def handle_test_llm(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         cfg = self.get_effective_config()
         ai_cfg = cfg.get("ai", {})
+        protocol = str(
+            body.get("protocol") or ai_cfg.get("protocol", "o5_realtime") or "o5_realtime"
+        ).strip().lower()
+        if protocol == "o5_realtime":
+            fields = self._probe_o5_fields(body, ai_cfg)
+            res = probe_o5_realtime(**fields)
+            return HTTPStatus.OK, res
         api_base = str(body.get("api_base") or ai_cfg.get("api_base", "")).strip()
         model = str(body.get("model") or ai_cfg.get("model", "MiniCPM-V-4.7-35B-A3B")).strip()
         timeout_s = float(body.get("timeout_s") or ai_cfg.get("timeout_s", 12.0))
@@ -958,7 +1016,10 @@ class WebAdminServer:
             or "home"
         ).strip().lower()
         allowed, reason = is_cloud_upload_allowed(
-            ctrl.vlm.api_base, cfg, arming_mode, "qa"
+            getattr(ctrl.vlm, "policy_url", "") or ctrl.vlm.api_base,
+            cfg,
+            arming_mode,
+            "qa",
         )
         try:
             res = ctrl.agent.handle_text(question)

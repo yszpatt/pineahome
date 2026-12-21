@@ -180,8 +180,7 @@ def _normalize_phase1_fields(cfg: dict[str, Any]) -> dict[str, Any]:
             ai_cfg.get("protocol", "o5_realtime") or "o5_realtime"
         ).strip().lower()
         ai_cfg["realtime_url"] = str(
-            ai_cfg.get("realtime_url", "wss://api.modelbest.cn/v1/realtime")
-            or "wss://api.modelbest.cn/v1/realtime"
+            ai_cfg.get("realtime_url", "wss://api.modelbest.cn/v1/realtime") or ""
         ).strip()
         rt_defaults = PHASE1_DEFAULTS["ai"]["realtime"]
         rt = ai_cfg.get("realtime")

@@ -738,6 +738,13 @@ async def ws_send_json(ws: Any, message: dict[str, Any]) -> None:
         await res
 
 
+async def ws_recv(ws: Any) -> Any:
+    res = ws.recv()
+    if inspect.isawaitable(res):
+        return await res
+    return res
+
+
 async def ws_close_quietly(ws: Any, timeout_s: float = 1.0) -> None:
     close = getattr(ws, "close", None)
     if not callable(close):

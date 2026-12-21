@@ -208,6 +208,9 @@ class PineaHomeController:
         self.tools = HAToolExecutor(self.ha, self.store, cfg, self.bus, fill_light=self.fill_light)
         self.rules = SpatialRuleEngine(cfg)
         self.vlm = VLMClient(cfg)
+        self.vlm.privacy_check = lambda: bool(
+            self.store.status_summary(max_alerts=0)["privacy_mode"]
+        )
 
         v_cfg = cfg.get("vision", {})
         storage_cfg = v_cfg.get("storage", {}) if isinstance(v_cfg, dict) else {}

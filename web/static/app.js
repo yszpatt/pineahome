@@ -47,7 +47,7 @@
     },
     token: sessionStorage.getItem("pinea_web_token") || "",
     pollTimer: null,
-    diagResults: { ha: null, asr: null, llm: null, tts: null },
+    diagResults: { ha: null, asr: null, llm: null, realtime: null, tts: null },
     visionContext: null,
     visionEvents: [],
     pickerCallback: null,
@@ -391,8 +391,8 @@
           </div>
           <div class="metric-box">
             <span class="metric-label">对话/多模态模型</span>
-            <span class="metric-value" style="font-size:15px;">${ai.configured ? "已就绪" : "未配置"}</span>
-            <span class="metric-sub">${esc(ai.model || "-")} (${esc(ai.auth_mode || "-")})</span>
+            <span class="metric-value" style="font-size:15px;">${ai.configured ? "已就绪" : "未配置"} · ${esc(ai.protocol === "chat_completions" ? "http" : "o5-realtime")}</span>
+            <span class="metric-sub">${esc(ai.model || "-")} (${esc(ai.auth_mode || "-")}) · ${esc(ai.realtime_state || "idle")}</span>
           </div>
         </div>
       </div>
@@ -427,11 +427,13 @@
             <button type="button" class="btn btn-secondary btn-sm" data-diag="ha">测试 HA 连接</button>
             <button type="button" class="btn btn-secondary btn-sm" data-diag="asr">测试 SenseVoice ASR</button>
             <button type="button" class="btn btn-secondary btn-sm" data-diag="llm">测试 MiniCPM 模型</button>
+            <button type="button" class="btn btn-secondary btn-sm" data-diag="realtime">测试 o5 握手</button>
           </div>
           <div class="stack-sm">
             <div><span class="text-xs muted">Home Assistant：</span>${renderDiagResult("ha")}</div>
             <div><span class="text-xs muted">语音识别 ASR：</span>${renderDiagResult("asr")}</div>
             <div><span class="text-xs muted">对话大模型：</span>${renderDiagResult("llm")}</div>
+            <div><span class="text-xs muted">o5 Realtime 握手：</span>${renderDiagResult("realtime")}</div>
           </div>
         </div>
       </div>
@@ -466,25 +468,66 @@
       max_tokens_field: "max_tokens",
       temperature: 0.2
     });
+    const rt = ai.realtime || (ai.realtime = {
+      enabled: true,
+      mode: "omni",
+      omni_mode: "video",
+      input_mode: "fc_duplex",
+      protocol_version: "5",
+      voice: "builtin:ref_minicpm_signature_fix.wav",
+      echo_mode: "auto",
+      input_volume: 1.0,
+      output_volume: 0.65,
+      mic_gate_while_playing: false,
+      allow_barge_in: true,
+      gate_tail_ms: 200,
+      idle_timeout_s: 25,
+      max_session_s: 180,
+      enable_video: true,
+      video_jpeg_quality: 60,
+      fallback_to_legacy_voice: true,
+      system_prompt: ""
+    });
+    const protocol = ai.protocol || "o5_realtime";
     const tempVal = (caps.temperature === null || caps.temperature === undefined) ? "" : caps.temperature;
     const authMode = state.meta.auth_mode || "";
     const account = state.meta.account || "";
-    const authBanner = (authMode === "modelbest_devsig" && !state.secretStatus["ai.api_key"]?.configured)
-      ? `<div class="diag-box ok">当前正在使用板载 ModelBest 设备签名鉴权 (devsig)${account ? " · 绑定账号: " + esc(account) : ""}。如需切换至自建或第三方兼容接口，请填写下方 API Key。</div>`
-      : (state.secretStatus["ai.api_key"]?.configured
-          ? '<div class="diag-box">当前使用自定义 Bearer API Key 鉴权。如需切回板载 ModelBest 设备绑定签名，点击下方「清空」后保存。</div>'
-          : '<div class="diag-box muted">尚未配置 API Key；若设备已绑定 ModelBest 账号则自动回退 devsig 签名。</div>');
+    const keyConfigured = Boolean(state.secretStatus["ai.api_key"]?.configured);
+    const authBanner = (authMode === "modelbest_devsig" && !keyConfigured)
+      ? `<div class="diag-box ok">当前正在使用板载 ModelBest 设备签名鉴权 (devsig)${account ? " · 绑定账号: " + esc(account) : ""}。o5 Realtime 握手将按每次连接生成 RFC 9421 单次签名；若使用 o5gw 或账号专属 Key 请在下方填写 API Key 切换 Bearer。</div>`
+      : (keyConfigured
+          ? '<div class="diag-box">当前使用自定义 Bearer API Key 鉴权（o5 握手将仅携带 Authorization: Bearer，不附加设备签名）。如需切回板载 ModelBest 设备绑定签名，点击下方「清空」后保存。</div>'
+          : '<div class="diag-box muted">尚未配置 API Key；若设备已绑定 ModelBest 账号则自动回退 devsig 签名，否则需填写个人 API Key 才能连接 o5 Realtime。</div>');
 
     root.innerHTML = `
       <div class="card">
         <div class="card-head">
           <div>
-            <h3>多模态对话与视觉大模型 (OpenAI 兼容)</h3>
-            <p class="text-xs muted">同时用于复杂语义理解、多模态问答及 L2 画面二次复核</p>
+            <h3>多模态对话与视觉大模型 (o5 Realtime / OpenAI 兼容)</h3>
+            <p class="text-xs muted">默认全切 minicpm-o5-realtime 实时全模态对话；保留 chat_completions 作为局域网/旧接口高级兼容回退</p>
           </div>
-          <button type="button" class="btn btn-secondary btn-sm" id="ai-test-btn">测试当前模型参数</button>
+          <div class="chip-row">
+            <button type="button" class="btn btn-secondary btn-sm" id="ai-test-btn">测试当前模型参数</button>
+            <button type="button" class="btn btn-secondary btn-sm" id="ai-test-realtime-btn">测试 o5 握手</button>
+          </div>
         </div>
         ${authBanner}
+        <div class="grid-2">
+          <div class="field">
+            <label for="ai-protocol">协议模式 (ai.protocol)</label>
+            <select id="ai-protocol">
+              <option value="o5_realtime" ${protocol === "o5_realtime" ? "selected" : ""}>o5_realtime — WebSocket 全模态实时（推荐/默认）</option>
+              <option value="chat_completions" ${protocol === "chat_completions" ? "selected" : ""}>chat_completions — OpenAI HTTP 兼容（高级回退）</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="ai-realtime-url">Realtime 端点 (ai.realtime_url)</label>
+            <div class="field-row">
+              <input id="ai-realtime-url" type="text" value="${esc(ai.realtime_url || "wss://api.modelbest.cn/v1/realtime")}" placeholder="wss://api.modelbest.cn/v1/realtime" />
+              <button type="button" class="btn btn-secondary btn-sm" id="ai-realtime-official">ModelBest 官方</button>
+            </div>
+          </div>
+        </div>
         <div class="field">
           <label>接口预设快捷填入</label>
           <div class="chip-row">
@@ -506,11 +549,12 @@
           })}
           <div class="field">
             <label for="ai-model">模型名称 (model)</label>
-            <input id="ai-model" type="text" value="${esc(ai.model || "")}" placeholder="MiniCPM-V-4.7-35B-A3B" />
+            <input id="ai-model" type="text" value="${esc(ai.model || "")}" placeholder="minicpm-o5-realtime" />
             <div class="chip-row">
-              <button type="button" class="btn btn-ghost btn-sm" data-aimodel="MiniCPM-V-4.7-35B-A3B">MiniCPM-V-4.7-35B-A3B</button>
-              <button type="button" class="btn btn-ghost btn-sm" data-aimodel="MiniCPM-o-2.6">MiniCPM-o-2.6</button>
-              <button type="button" class="btn btn-ghost btn-sm" data-aimodel="qwen2.5-vl">qwen2.5-vl</button>
+              <button type="button" class="btn btn-ghost btn-sm" data-aimodel="minicpm-o5-realtime" data-aiprotocol="o5_realtime" data-airealtime="wss://api.modelbest.cn/v1/realtime">minicpm-o5-realtime (默认实时)</button>
+              <button type="button" class="btn btn-ghost btn-sm" data-aimodel="MiniCPM-V-4.7-35B-A3B" data-aiprotocol="chat_completions">MiniCPM-V-4.7-35B-A3B (HTTP)</button>
+              <button type="button" class="btn btn-ghost btn-sm" data-aimodel="MiniCPM-o-2.6" data-aiprotocol="chat_completions">MiniCPM-o-2.6 (HTTP)</button>
+              <button type="button" class="btn btn-ghost btn-sm" data-aimodel="qwen2.5-vl" data-aiprotocol="chat_completions">qwen2.5-vl (局域网)</button>
             </div>
           </div>
           <div class="grid-2">
@@ -538,10 +582,107 @@
         <div class="sub-card">
           <div class="card-head">
             <div>
+              <h4>o5 实时语音与全模态对话 (ai.realtime)</h4>
+              <p class="text-xs muted">1 秒音频 unit 时钟 · 16kHz 双工 AEC · 512×384 JPEG 隐私遮罩上行 · 空闲自动断连省额度</p>
+            </div>
+            <button type="button" class="btn btn-secondary btn-sm" id="ai-test-vision-btn">测试视觉输入 (probe_vision)</button>
+          </div>
+          <div class="grid-3">
+            <label class="switch-line">
+              <span><strong>启用实时语音对话 (enabled)</strong></span>
+              <input id="ai-rt-enabled" type="checkbox" ${rt.enabled !== false ? "checked" : ""} />
+            </label>
+            <label class="switch-line">
+              <span><strong>允许说话打断 (allow_barge_in)</strong></span>
+              <input id="ai-rt-barge-in" type="checkbox" ${rt.allow_barge_in !== false ? "checked" : ""} />
+            </label>
+            <label class="switch-line">
+              <span><strong>播放期半双工硬门控</strong></span>
+              <input id="ai-rt-mic-gate" type="checkbox" ${rt.mic_gate_while_playing ? "checked" : ""} />
+            </label>
+            <label class="switch-line">
+              <span><strong>启用视频帧上行 (enable_video)</strong></span>
+              <input id="ai-rt-enable-video" type="checkbox" ${rt.enable_video !== false ? "checked" : ""} />
+            </label>
+            <label class="switch-line">
+              <span><strong>失败自动降级传统语音</strong></span>
+              <input id="ai-rt-fallback" type="checkbox" ${rt.fallback_to_legacy_voice !== false ? "checked" : ""} />
+            </label>
+            <div class="field">
+              <label for="ai-rt-omni-mode">交互模态 (omni_mode)</label>
+              <select id="ai-rt-omni-mode">
+                <option value="video" ${rt.omni_mode === "video" ? "selected" : ""}>video — 看+听+说</option>
+                <option value="audio" ${rt.omni_mode === "audio" ? "selected" : ""}>audio — 仅听+说</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="ai-rt-input-mode">工具调用模式 (input_mode)</label>
+              <select id="ai-rt-input-mode">
+                <option value="fc_duplex" ${rt.input_mode === "fc_duplex" ? "selected" : ""}>fc_duplex — 支持 HA 工具调用</option>
+                <option value="full_duplex" ${rt.input_mode === "full_duplex" ? "selected" : ""}>full_duplex — 纯对话</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="ai-rt-proto-ver">协议版本 (protocol_version)</label>
+              <select id="ai-rt-proto-ver">
+                <option value="5" ${String(rt.protocol_version) === "5" ? "selected" : ""}>5 — 当前</option>
+                <option value="4" ${String(rt.protocol_version) === "4" ? "selected" : ""}>4 — 兼容</option>
+                <option value="3" ${String(rt.protocol_version) === "3" ? "selected" : ""}>3 — 旧版</option>
+                <option value="auto" ${String(rt.protocol_version) === "auto" ? "selected" : ""}>auto</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="ai-rt-voice">音色 (voice)</label>
+              <input id="ai-rt-voice" type="text" value="${esc(rt.voice || "builtin:ref_minicpm_signature_fix.wav")}" placeholder="builtin:ref_minicpm_signature_fix.wav" />
+            </div>
+            <div class="field">
+              <label for="ai-rt-echo-mode">回声消除模式 (echo_mode)</label>
+              <select id="ai-rt-echo-mode">
+                <option value="auto" ${rt.echo_mode === "auto" ? "selected" : ""}>auto — 优先硬件 VQE</option>
+                <option value="hwref" ${rt.echo_mode === "hwref" ? "selected" : ""}>hwref — o5-hwref-capture</option>
+                <option value="axfixed" ${rt.echo_mode === "axfixed" ? "selected" : ""}>axfixed — AX630C VQE</option>
+                <option value="subband" ${rt.echo_mode === "subband" ? "selected" : ""}>subband — 子带抑制</option>
+                <option value="half_duplex" ${rt.echo_mode === "half_duplex" ? "selected" : ""}>half_duplex — 半双工兜底</option>
+                <option value="gate" ${rt.echo_mode === "gate" ? "selected" : ""}>gate — 硬门控</option>
+                <option value="off" ${rt.echo_mode === "off" ? "selected" : ""}>off</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="ai-rt-output-vol">扬声器音量 (output_volume, 0~1.0)</label>
+              <input id="ai-rt-output-vol" type="number" step="0.05" min="0" max="1" value="${esc(rt.output_volume ?? 0.65)}" />
+            </div>
+            <div class="field">
+              <label for="ai-rt-input-vol">麦克风输入增益 (input_volume)</label>
+              <input id="ai-rt-input-vol" type="number" step="0.05" min="0" max="1" value="${esc(rt.input_volume ?? 1.0)}" />
+            </div>
+            <div class="field">
+              <label for="ai-rt-gate-tail">播放门控尾沿 (gate_tail_ms)</label>
+              <input id="ai-rt-gate-tail" type="number" step="10" min="0" max="5000" value="${esc(rt.gate_tail_ms ?? 200)}" />
+            </div>
+            <div class="field">
+              <label for="ai-rt-jpeg-quality">视频上行质量 (jpeg_quality, 30~85)</label>
+              <input id="ai-rt-jpeg-quality" type="number" step="1" min="30" max="85" value="${esc(rt.video_jpeg_quality ?? 60)}" />
+            </div>
+            <div class="field">
+              <label for="ai-rt-idle-timeout">空闲自动断开秒数 (idle_timeout_s)</label>
+              <input id="ai-rt-idle-timeout" type="number" step="1" min="1" max="3600" value="${esc(rt.idle_timeout_s ?? 25)}" />
+            </div>
+            <div class="field">
+              <label for="ai-rt-max-session">单次最长会话秒数 (max_session_s)</label>
+              <input id="ai-rt-max-session" type="number" step="1" min="1" max="3600" value="${esc(rt.max_session_s ?? 180)}" />
+            </div>
+          </div>
+          <div class="field">
+            <label for="ai-rt-system-prompt">自定义系统提示词 (system_prompt，留空使用内置 PineaHome 角色)</label>
+            <textarea id="ai-rt-system-prompt" rows="2" placeholder="留空使用内置客厅中控人格与工具调用提示">${esc(rt.system_prompt || "")}</textarea>
+          </div>
+        </div>
+        <div class="sub-card">
+          <div class="card-head">
+            <div>
               <h4>多模态能力与请求体参数 (ai.capabilities)</h4>
               <p class="text-xs muted">控制多帧上传上限、JSON 输出模式、token 字段兼容与温度（留空则不发送 temperature）</p>
             </div>
-            <button type="button" class="btn btn-secondary btn-sm" id="ai-test-vision-btn">测试视觉输入 (probe_vision)</button>
           </div>
           <div class="grid-3">
             <label class="switch-line">
@@ -570,18 +711,33 @@
           </div>
         </div>
         <div>
-          <div class="text-xs muted" style="margin-bottom:4px;">模型连通性测试结果：</div>
+          <div class="text-xs muted" style="margin-bottom:4px;">模型与 o5 握手连通性测试结果：</div>
           ${renderDiagResult("llm")}
+          ${renderDiagResult("realtime")}
         </div>
       </div>
     `;
 
     wireSecretFields(root);
-    $("ai-base").addEventListener("input", (e) => { state.draft.ai.api_base = e.target.value.trim(); markDirty(); });
-    $("ai-model").addEventListener("input", (e) => { state.draft.ai.model = e.target.value.trim(); markDirty(); });
-    $("ai-timeout").addEventListener("input", (e) => { state.draft.ai.timeout_s = Number(e.target.value || 12); markDirty(); });
-    $("ai-budget").addEventListener("input", (e) => { state.draft.ai.daily_vlm_budget = Number(e.target.value || 0); markDirty(); });
-    $("ai-reserve").addEventListener("input", (e) => { state.draft.ai.budget_reserve_pct = Number(e.target.value || 0); markDirty(); });
+    const bindNum = (id, key, fallback) => {
+      $(id).addEventListener("input", (e) => {
+        const raw = e.target.value.trim();
+        ai[key] = raw === "" ? fallback : Number(raw);
+        markDirty();
+      });
+    };
+    $("ai-protocol").addEventListener("change", (e) => { ai.protocol = e.target.value; markDirty(); });
+    $("ai-realtime-url").addEventListener("input", (e) => { ai.realtime_url = e.target.value.trim(); markDirty(); });
+    $("ai-realtime-official").addEventListener("click", () => {
+      ai.realtime_url = "wss://api.modelbest.cn/v1/realtime";
+      $("ai-realtime-url").value = ai.realtime_url;
+      markDirty();
+    });
+    $("ai-base").addEventListener("input", (e) => { ai.api_base = e.target.value.trim(); markDirty(); });
+    $("ai-model").addEventListener("input", (e) => { ai.model = e.target.value.trim(); markDirty(); });
+    bindNum("ai-timeout", "timeout_s", 12);
+    bindNum("ai-budget", "daily_vlm_budget", 100);
+    bindNum("ai-reserve", "budget_reserve_pct", 20);
     $("ai-cap-multi").addEventListener("change", (e) => { caps.multi_image = e.target.checked; markDirty(); });
     $("ai-cap-frames").addEventListener("input", (e) => { caps.max_frames = Number(e.target.value || 1); markDirty(); });
     $("ai-cap-json").addEventListener("change", (e) => { caps.json_mode = e.target.value; markDirty(); });
@@ -592,6 +748,25 @@
       caps.temperature = raw === "" ? null : Number(raw);
       markDirty();
     });
+    // Realtime card bindings
+    $("ai-rt-enabled").addEventListener("change", (e) => { rt.enabled = e.target.checked; markDirty(); });
+    $("ai-rt-barge-in").addEventListener("change", (e) => { rt.allow_barge_in = e.target.checked; markDirty(); });
+    $("ai-rt-mic-gate").addEventListener("change", (e) => { rt.mic_gate_while_playing = e.target.checked; markDirty(); });
+    $("ai-rt-enable-video").addEventListener("change", (e) => { rt.enable_video = e.target.checked; markDirty(); });
+    $("ai-rt-fallback").addEventListener("change", (e) => { rt.fallback_to_legacy_voice = e.target.checked; markDirty(); });
+    $("ai-rt-omni-mode").addEventListener("change", (e) => { rt.omni_mode = e.target.value; markDirty(); });
+    $("ai-rt-input-mode").addEventListener("change", (e) => { rt.input_mode = e.target.value; markDirty(); });
+    $("ai-rt-proto-ver").addEventListener("change", (e) => { rt.protocol_version = e.target.value; markDirty(); });
+    $("ai-rt-voice").addEventListener("input", (e) => { rt.voice = e.target.value.trim(); markDirty(); });
+    $("ai-rt-echo-mode").addEventListener("change", (e) => { rt.echo_mode = e.target.value; markDirty(); });
+    $("ai-rt-output-vol").addEventListener("input", (e) => { rt.output_volume = Number(e.target.value || 0); markDirty(); });
+    $("ai-rt-input-vol").addEventListener("input", (e) => { rt.input_volume = Number(e.target.value || 0); markDirty(); });
+    $("ai-rt-gate-tail").addEventListener("input", (e) => { rt.gate_tail_ms = Number(e.target.value || 0); markDirty(); });
+    $("ai-rt-jpeg-quality").addEventListener("input", (e) => { rt.video_jpeg_quality = Number(e.target.value || 60); markDirty(); });
+    $("ai-rt-idle-timeout").addEventListener("input", (e) => { rt.idle_timeout_s = Number(e.target.value || 25); markDirty(); });
+    $("ai-rt-max-session").addEventListener("input", (e) => { rt.max_session_s = Number(e.target.value || 180); markDirty(); });
+    $("ai-rt-system-prompt").addEventListener("input", (e) => { rt.system_prompt = e.target.value; markDirty(); });
+
     root.querySelectorAll("[data-aibase]").forEach((b) => b.addEventListener("click", () => {
       state.draft.ai.api_base = b.dataset.aibase;
       $("ai-base").value = b.dataset.aibase;
@@ -600,9 +775,18 @@
     root.querySelectorAll("[data-aimodel]").forEach((b) => b.addEventListener("click", () => {
       state.draft.ai.model = b.dataset.aimodel;
       $("ai-model").value = b.dataset.aimodel;
+      if (b.dataset.aiprotocol) {
+        state.draft.ai.protocol = b.dataset.aiprotocol;
+        $("ai-protocol").value = b.dataset.aiprotocol;
+      }
+      if (b.dataset.airealtime) {
+        state.draft.ai.realtime_url = b.dataset.airealtime;
+        $("ai-realtime-url").value = b.dataset.airealtime;
+      }
       markDirty();
     }));
     $("ai-test-btn").addEventListener("click", () => runDiagnostic("llm"));
+    $("ai-test-realtime-btn").addEventListener("click", () => runDiagnostic("realtime"));
     $("ai-test-vision-btn").addEventListener("click", () => runDiagnostic("llm", { probe_vision: true }));
   }
 
@@ -1781,10 +1965,16 @@
         };
       } else if (kind === "llm") {
         const ai = d.ai || {};
+        const rt = ai.realtime || {};
         body = {
+          protocol: ai.protocol || "o5_realtime",
           api_base: ai.api_base,
+          realtime_url: ai.realtime_url,
           model: ai.model,
           timeout_s: ai.timeout_s,
+          protocol_version: rt.protocol_version || "5",
+          omni_mode: rt.omni_mode || (ai.protocol === "chat_completions" ? "video" : "audio"),
+          voice: rt.voice || "",
           api_key: state.secretInputs["ai.api_key"],
           clear_api_key: state.clearSecrets.has("ai.api_key"),
           capabilities: ai.capabilities || {}
@@ -1792,8 +1982,27 @@
         if (extraBody && typeof extraBody === "object") {
           body = Object.assign(body, extraBody);
         }
+      } else if (kind === "realtime") {
+        const ai = d.ai || {};
+        const rt = ai.realtime || {};
+        body = {
+          protocol: "o5_realtime",
+          api_base: ai.api_base,
+          realtime_url: ai.realtime_url,
+          model: ai.model,
+          timeout_s: ai.timeout_s,
+          protocol_version: rt.protocol_version || "5",
+          omni_mode: rt.omni_mode || "video",
+          voice: rt.voice || "",
+          api_key: state.secretInputs["ai.api_key"],
+          clear_api_key: state.clearSecrets.has("ai.api_key")
+        };
+        if (extraBody && typeof extraBody === "object") {
+          body = Object.assign(body, extraBody);
+        }
       }
-      state.diagResults[kind] = await apiFetch("/api/test/" + kind, { method: "POST", body: JSON.stringify(body) });
+      const endpoint = kind === "realtime" ? "/api/test/realtime" : ("/api/test/" + kind);
+      state.diagResults[kind] = await apiFetch(endpoint, { method: "POST", body: JSON.stringify(body) });
     } catch (err) {
       state.diagResults[kind] = { ok: false, error: err.message };
     }

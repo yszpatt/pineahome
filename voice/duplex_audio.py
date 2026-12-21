@@ -232,7 +232,10 @@ class HwRefCaptureBackend(AudioBackendBase):
             logger.debug("o5-hwref-capture write failed: %s", exc)
 
     def flush(self) -> None:
+        should_reopen = self.available
         self.close()
+        if should_reopen:
+            self.open()
 
     def is_playing(self) -> bool:
         with self._lock:
@@ -574,6 +577,24 @@ class DuplexAudioPipeline:
         except Exception as exc:
             logger.warning("Duplex audio open failed: %s", exc)
             ok = False
+        if not ok and self._owns_backend and isinstance(backend, HwRefCaptureBackend):
+            try:
+                backend.close()
+            except Exception:
+                pass
+            alt = SubbandAplayBackend(
+                echo_mode=self.echo_mode if self.echo_mode not in ("auto", "hwref", "axfixed") else "subband",
+                mic_duck=self.mic_duck,
+                mic_gate_while_playing=self.mic_gate_while_playing,
+                gate_tail_ms=int(self.gate_tail_s * 1000),
+            )
+            with self._lock:
+                self._backend = alt
+            try:
+                ok = bool(alt.open())
+            except Exception as exc:
+                logger.warning("Duplex audio fallback open failed: %s", exc)
+                ok = False
         if not ok:
             logger.warning("Duplex audio backend unavailable; using zero mic units")
         return bool(ok)

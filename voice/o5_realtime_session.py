@@ -36,6 +36,7 @@ from core.o5_protocol import (
     open_o5_ws,
     pad_audio_unit_16k,
     ws_close_quietly,
+    ws_recv,
     ws_send_json,
 )
 from vision.vlm_client import is_cloud_upload_allowed
@@ -296,6 +297,10 @@ class O5RealtimeSession:
             ws_connect = kwargs.pop("connect_fn", None) or kwargs.pop("ws_connect_fn", None)
         if device_signer is None:
             device_signer = kwargs.pop("signer", None)
+        if budget_guard is None:
+            budget_guard = kwargs.pop("budget_check", None)
+        if on_state is None:
+            on_state = kwargs.pop("state_callback", None)
 
         self.cfg = cfg
         self.store = store
@@ -624,8 +629,7 @@ class O5RealtimeSession:
             while not self._stop_complete():
                 if recv_task is None or recv_task.done():
                     try:
-                        res = ws.recv()
-                        recv_task = res if isinstance(res, asyncio.Task) else asyncio.ensure_future(res)
+                        recv_task = asyncio.ensure_future(ws_recv(ws))
                     except Exception as exc:
                         if not self.was_ready:
                             self._mark_failure("connection_lost", str(exc))
@@ -1219,6 +1223,8 @@ class O5OneShotVisionClient:
     ) -> str:
         return str(self.run(prompt, frames, **kwargs).get("text", ""))
 
+    analyze_scene = query
+
     async def _async_run(
         self,
         prompt: str,
@@ -1298,7 +1304,7 @@ class O5OneShotVisionClient:
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
                         raise asyncio.TimeoutError()
-                    raw = await asyncio.wait_for(ws.recv(), timeout=remaining)
+                    raw = await asyncio.wait_for(ws_recv(ws), timeout=remaining)
                     ev = codec.parse_server_event(raw)
                     if isinstance(ev, ReadyEvent):
                         return ev.session_id
@@ -1329,7 +1335,7 @@ class O5OneShotVisionClient:
                     # Allow quick completion for gateways that only emit text deltas before close.
                     wait_for = min(wait_for, max(0.05, 0.35 - (now - last_text_ts)))
                 try:
-                    raw = await asyncio.wait_for(ws.recv(), timeout=wait_for)
+                    raw = await asyncio.wait_for(ws_recv(ws), timeout=wait_for)
                 except asyncio.TimeoutError:
                     if last_text_ts is not None:
                         break

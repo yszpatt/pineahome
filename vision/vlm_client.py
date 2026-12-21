@@ -246,10 +246,14 @@ class VLMClient:
             self.last_degraded = False
 
     @property
+    def policy_url(self) -> str:
+        if self.protocol == "o5_realtime":
+            return self.realtime_url or self.api_base
+        return self.api_base
+
+    @property
     def configured(self) -> bool:
-        endpoint = self.realtime_url or self.api_base if self.protocol == "o5_realtime" else self.api_base
-        if self.protocol == "o5_realtime" and not endpoint:
-            endpoint = self.api_base
+        endpoint = self.policy_url
         return bool(endpoint and (self.api_key or self.device_signer is not None))
 
     def calls_today(self) -> int:
@@ -310,7 +314,7 @@ class VLMClient:
             api_base = self.api_base
             protocol = self.protocol
             realtime_url = self.realtime_url
-        policy_url = realtime_url or api_base if protocol == "o5_realtime" else api_base
+        policy_url = (realtime_url or api_base) if protocol == "o5_realtime" else api_base
         allowed, policy_reason = is_cloud_upload_allowed(
             policy_url, cfg_snapshot, arming_mode, task_type
         )
@@ -339,6 +343,27 @@ class VLMClient:
                 degraded=True,
                 reason="empty_frame",
             )
+
+        if self.privacy_check is not None:
+            try:
+                if bool(self.privacy_check()):
+                    self.last_degraded = True
+                    return VLMDecision(
+                        confirmed=False,
+                        summary="隐私模式已开启，禁止上传画面",
+                        speech=fallback_speech,
+                        degraded=True,
+                        reason="privacy_mode",
+                    )
+            except Exception:
+                self.last_degraded = True
+                return VLMDecision(
+                    confirmed=False,
+                    summary="隐私状态检查失败，已禁止上传画面",
+                    speech=fallback_speech,
+                    degraded=True,
+                    reason="privacy_check_failed",
+                )
 
         caps = self.capabilities
         if not caps.get("multi_image", True):
@@ -461,12 +486,14 @@ class VLMClient:
                     degraded=True,
                     reason="privacy_check_failed",
                 )
-        from voice.o5_realtime_session import O5OneShotVisionClient
+        client_cls = globals().get("O5OneShotVisionClient")
+        if client_cls is None:
+            from voice.o5_realtime_session import O5OneShotVisionClient as client_cls
 
         ai_cfg = cfg_snapshot.get("ai", {}) if isinstance(cfg_snapshot, dict) else {}
         rt = ai_cfg.get("realtime") if isinstance(ai_cfg, dict) else {}
         pv = str((rt or {}).get("protocol_version", "5") or "5")
-        client = O5OneShotVisionClient(
+        client = client_cls(
             cfg_snapshot,
             device_signer=self.device_signer,
             connect_fn=self.realtime_connect_fn,

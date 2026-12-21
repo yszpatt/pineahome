@@ -1,6 +1,7 @@
 """Read-only connectivity diagnostics and local NPU model discovery for PineaHome Web Admin."""
 from __future__ import annotations
 
+import asyncio
 import base64
 import io
 import logging
@@ -12,6 +13,16 @@ from typing import Any
 import requests
 
 from core.modelbest_auth import load_modelbest_signer, post_chat_completions
+from core.o5_protocol import (
+    DEFAULT_VOICE,
+    O5ProtocolCodec,
+    SILENT_UNIT_16K,
+    open_o5_ws,
+    ws_close_quietly,
+    ws_recv,
+    ws_send_json,
+    normalize_protocol_version,
+)
 from voice.audio_mgr import pcm_bytes_to_wav_bytes
 
 logger = logging.getLogger(__name__)
@@ -306,3 +317,263 @@ def test_llm_connection(
                 sess.close()
             except Exception:
                 pass
+
+
+def _redact_error_text(text: Any, secret: str = "") -> str:
+    msg = str(text or "")
+    key = str(secret or "").strip()
+    if key:
+        msg = msg.replace(key, "***")
+    return msg
+
+
+def _is_unauthorized_error(exc: Exception) -> bool:
+    status = getattr(exc, "status_code", None)
+    if status in (401, 403):
+        return True
+    resp = getattr(exc, "response", None)
+    try:
+        code = getattr(resp, "status_code", None)
+        if code in (401, 403):
+            return True
+    except Exception:
+        pass
+    text = str(exc).lower()
+    return any(tok in text for tok in ("401", "403", "unauthorized", "invalid_api_key", "forbidden"))
+
+
+def probe_o5_realtime(
+    realtime_url: str = "",
+    model: str = "minicpm-o5-realtime",
+    api_key: str = "",
+    auth_mode: str = "",
+    device_signer: Any = None,
+    timeout_s: float = 12.0,
+    probe_vision: bool = False,
+    protocol_version: str = "5",
+    omni_mode: str = "video",
+    voice: str = DEFAULT_VOICE,
+    api_base: str = "",
+    connect_fn: Any = None,
+) -> dict[str, Any]:
+    """Handshake-probe the o5 realtime WS endpoint without sustained billing.
+
+    Plain mode connects, sends ``session.init(generate_audio=false)``, waits for
+    ``session.created`` and immediately closes. With ``probe_vision=True`` it also
+    sends one in-memory synthetic 32x32 JPEG in a short generate_audio=false session.
+    Never returns raw API keys.
+    """
+    key = str(api_key or "").strip()
+    url_in = str(realtime_url or "").strip()
+    base_in = str(api_base or "").strip()
+    model_id = str(model or "minicpm-o5-realtime").strip()
+    pv = normalize_protocol_version(protocol_version, "5")
+    if pv == "auto":
+        pv = "5"
+    effective_mode = "bearer" if key else str(auth_mode or "").strip()
+    signer = device_signer
+    if not key and signer is None and effective_mode in ("", "modelbest_devsig"):
+        signer = load_modelbest_signer()
+    result: dict[str, Any] = {
+        "ok": False,
+        "latency_ms": 0.0,
+        "auth_mode": "bearer" if key else ("modelbest_devsig" if signer is not None else "unconfigured"),
+        "protocol_version": pv,
+        "model": model_id,
+        "vision_probe": bool(probe_vision),
+        "ws_connected": False,
+        "session_created": False,
+    }
+    if not url_in and not base_in:
+        result["error_code"] = "unconfigured"
+        result["error"] = "未配置 realtime_url 或 api_base 地址"
+        return result
+    if not key and signer is None:
+        result["error_code"] = "unconfigured"
+        result["error"] = "未配置 API Key，且当前未检测到 ModelBest 设备绑定签名"
+        return result
+
+    from voice.o5_realtime_session import O5RealtimeError, O5AuthError, resolve_o5_ws_target
+
+    proxy_cfg = {
+        "ai": {
+            "api_base": base_in,
+            "realtime_url": url_in,
+            "api_key": key,
+            "auth_mode": effective_mode,
+            "model": model_id,
+            "timeout_s": max(2.0, float(timeout_s or 12.0)),
+            "realtime": {
+                "protocol_version": pv,
+                "omni_mode": str(omni_mode or "video"),
+                "voice": str(voice or DEFAULT_VOICE),
+            },
+        }
+    }
+    try:
+        ws_url, headers, auth_label, resolved_pv = resolve_o5_ws_target(
+            proxy_cfg,
+            device_signer=signer,
+            allow_unauthenticated=False,
+        )
+    except O5AuthError as exc:
+        result["error_code"] = getattr(exc, "code", "unconfigured")
+        result["error"] = _redact_error_text(exc, key)
+        return result
+    except Exception as exc:
+        result["error_code"] = "invalid_url"
+        result["error"] = _redact_error_text(exc, key)
+        return result
+    result["auth_mode"] = auth_label
+    result["protocol_version"] = resolved_pv
+    result["ws_url"] = ws_url
+
+    total_timeout = max(2.0, float(timeout_s or 12.0))
+    probe_jpeg_len = 0
+    probe_jpeg: bytes | None = None
+    if probe_vision:
+        try:
+            probe_jpeg = _make_probe_jpeg()
+            probe_jpeg_len = len(probe_jpeg)
+            result["probe_image_bytes"] = probe_jpeg_len
+        except Exception as exc:
+            result["ok"] = False
+            result["error_code"] = "probe_image_failed"
+            result["error"] = f"无法生成视觉探测图像: {exc}"
+            return result
+
+    async def _run() -> None:
+        codec = O5ProtocolCodec(resolved_pv)
+        t0 = time.monotonic()
+        text_parts: list[str] = []
+        session_id = ""
+        ctx = open_o5_ws(
+            ws_url,
+            headers,
+            connect_fn=connect_fn,
+            timeout_s=min(15.0, total_timeout),
+        )
+        ws = None
+        try:
+            ws = await asyncio.wait_for(ctx.__aenter__(), timeout=min(15.0, total_timeout))
+            result["ws_connected"] = True
+            init_msg = codec.build_session_init(
+                "你是 PineaHome 助手。",
+                tools=None,
+                generate_audio=False,
+                voice=str(voice or DEFAULT_VOICE),
+                mode="omni",
+                omni_mode=str(omni_mode or ("video" if probe_vision else "audio")),
+                input_mode="full_duplex",
+                protocol_version=resolved_pv,
+            )
+            await ws_send_json(ws, init_msg)
+            deadline = time.monotonic() + total_timeout
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise asyncio.TimeoutError()
+                raw = await asyncio.wait_for(ws_recv(ws), timeout=remaining)
+                ev = codec.parse_server_event(raw)
+                if ev.__class__.__name__ == "ReadyEvent":
+                    session_id = getattr(ev, "session_id", "")
+                    result["session_created"] = True
+                    result["latency_ms"] = round((time.monotonic() - t0) * 1000.0, 1)
+                    break
+                if ev.__class__.__name__ == "ErrorEvent":
+                    raise O5RealtimeError(
+                        getattr(ev, "message", "") or "server_error",
+                        code=getattr(ev, "code", "server_error"),
+                    )
+                if ev.__class__.__name__ == "ClosedEvent":
+                    raise O5RealtimeError("session closed before created", code="closed")
+            result["session_id"] = session_id
+            if probe_vision:
+                assert probe_jpeg is not None
+                media = codec.build_input_append(SILENT_UNIT_16K, [probe_jpeg], force_listen=False)
+                await ws_send_json(ws, media)
+                last_text_ts: float | None = None
+                while time.monotonic() < deadline:
+                    now = time.monotonic()
+                    wait_for = deadline - now
+                    if last_text_ts is not None:
+                        wait_for = min(wait_for, max(0.05, 0.35 - (now - last_text_ts)))
+                    try:
+                        raw = await asyncio.wait_for(ws_recv(ws), timeout=wait_for)
+                    except asyncio.TimeoutError:
+                        if last_text_ts is not None:
+                            break
+                        continue
+                    except Exception:
+                        break
+                    ev = codec.parse_server_event(raw)
+                    name = ev.__class__.__name__
+                    if name == "TextDeltaEvent":
+                        piece = getattr(ev, "text", "")
+                        if piece:
+                            text_parts.append(piece)
+                            last_text_ts = time.monotonic()
+                    elif name in ("ListenEvent", "DoneEvent", "ClosedEvent", "ErrorEvent"):
+                        break
+                    elif name == "ToolCallEvent":
+                        break
+                reply = "".join(text_parts).strip()
+                result["reply"] = reply
+                if not result.get("latency_ms"):
+                    result["latency_ms"] = round((time.monotonic() - t0) * 1000.0, 1)
+            result["ok"] = True
+            mode_label = "API Key" if key else "ModelBest 设备签名"
+            if probe_vision:
+                result["message"] = (
+                    f"o5 视觉输入探测正常 ({result['latency_ms']} ms · "
+                    f"协议 v{resolved_pv} · {mode_label})"
+                )
+            else:
+                result["message"] = (
+                    f"o5 Realtime WS 握手与鉴权正常 ({result['latency_ms']} ms · "
+                    f"协议 v{resolved_pv} · {mode_label})"
+                )
+        finally:
+            if ws is not None:
+                try:
+                    await asyncio.wait_for(
+                        ws_send_json(ws, codec.build_session_close("probe_done")), timeout=0.8
+                    )
+                except Exception:
+                    pass
+            try:
+                await ctx.__aexit__(None, None, None)
+            except Exception:
+                pass
+            if ws is not None:
+                await ws_close_quietly(ws, timeout_s=0.8)
+
+    try:
+        asyncio.run(_run())
+    except Exception as exc:
+        if not result.get("latency_ms"):
+            result["latency_ms"] = 0.0
+        if _is_unauthorized_error(exc):
+            result["ok"] = False
+            result["error_code"] = "unauthorized"
+            result["error"] = (
+                "鉴权失败：设备签名未开通此模型或需要填写个人 API Key "
+                "(HTTP 401/403)"
+            )
+        elif isinstance(exc, asyncio.TimeoutError) or "timeout" in str(exc).lower():
+            result["ok"] = False
+            result["error_code"] = "timeout"
+            result["error"] = "等待 o5 Realtime 握手/响应超时"
+        else:
+            result["ok"] = False
+            result["error_code"] = getattr(exc, "code", "connect_failed") or "connect_failed"
+            result["error"] = _redact_error_text(f"o5 Realtime 探测失败: {exc}", key)
+    finally:
+        probe_jpeg = None
+        if isinstance(result.get("reply"), str) and key:
+            result["reply"] = result["reply"].replace(key, "***")
+    return result
+
+
+# Compatibility alias used in the implementation report.
+test_o5_realtime_connection = probe_o5_realtime

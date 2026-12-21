@@ -358,6 +358,7 @@ class WebAdminTests(unittest.TestCase):
                         "protected_entities": ["switch.cuco_cn_845634950_v3"],
                     },
                     "ai": {
+                        "protocol": "chat_completions",
                         "api_base": "https://api.modelbest.cn/v1",
                         "api_key": "ai-diag-key-888",
                     },
@@ -409,6 +410,7 @@ class WebAdminTests(unittest.TestCase):
                 tmp,
                 {
                     "ai": {
+                        "protocol": "chat_completions",
                         "api_base": "https://api.example.com/v1",
                         "api_key": "ai-vision-key-777",
                     },
@@ -584,6 +586,7 @@ class WebAdminTests(unittest.TestCase):
                 tmp,
                 {
                     "ai": {
+                        "protocol": "chat_completions",
                         "api_base": "https://api.example.com/v1",
                         "api_key": "ai-csrf-key-321",
                     },
