@@ -167,7 +167,7 @@ class O5ConfigTests(unittest.TestCase):
         self.assertEqual(ai["realtime_url"], "wss://api.modelbest.cn/v1/realtime")
         rt = ai["realtime"]
         self.assertTrue(rt["enabled"])
-        self.assertEqual(rt["mode"], "omni")
+        self.assertEqual(rt["mode"], "full_duplex")
         self.assertEqual(rt["omni_mode"], "video")
         self.assertEqual(rt["protocol_version"], "5")
         self.assertEqual(rt["voice"], "builtin:ref_minicpm_signature_fix.wav")

@@ -142,58 +142,104 @@ class HwRefCaptureBackend(AudioBackendBase):
         self._proc: subprocess.Popen[bytes] | None = None
         self._lock = threading.Lock()
         self._play_until = 0.0
+        self._write_q: queue.Queue[bytes | None] = queue.Queue(maxsize=64)
+        self._write_stop = threading.Event()
+        self._write_thread: threading.Thread | None = None
         self.available = self.binary_path.is_file() and os.access(str(self.binary_path), os.X_OK)
         self.last_error = ""
 
     def open(self) -> bool:
+        if not self.available:
+            return False
+        start_thread: threading.Thread | None = None
         with self._lock:
             if self._proc is not None and self._proc.poll() is None:
-                return True
-            if not self.available:
-                return False
-            cmd = [
-                str(self.binary_path),
-                "--engine",
-                self.engine,
-                "--play-rate",
-                str(self.play_rate),
-                "--device",
-                self.device,
-            ]
-            try:
-                self._proc = subprocess.Popen(
-                    cmd,
-                    stdin=subprocess.PIPE,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.DEVNULL,
-                    bufsize=0,
-                )
-                return True
-            except Exception as exc:
-                self.last_error = str(exc)
-                logger.warning("o5-hwref-capture start failed: %s", exc)
-                self._proc = None
-                self.available = False
-                return False
+                proc_ok = True
+            else:
+                cmd = [
+                    str(self.binary_path),
+                    "--engine",
+                    self.engine,
+                    "--play-rate",
+                    str(self.play_rate),
+                    "--device",
+                    self.device,
+                ]
+                try:
+                    self._proc = subprocess.Popen(
+                        cmd,
+                        stdin=subprocess.PIPE,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.DEVNULL,
+                        bufsize=0,
+                    )
+                    proc_ok = True
+                except Exception as exc:
+                    self.last_error = str(exc)
+                    logger.warning("o5-hwref-capture start failed: %s", exc)
+                    self._proc = None
+                    self.available = False
+                    proc_ok = False
+            if proc_ok:
+                self._write_stop.clear()
+                if self._write_thread is None or not self._write_thread.is_alive():
+                    start_thread = threading.Thread(
+                        target=self._write_loop,
+                        name="pinea-o5-hwref-write",
+                        daemon=True,
+                    )
+                    self._write_thread = start_thread
+        if start_thread is not None:
+            start_thread.start()
+        return proc_ok
 
-    def close(self) -> None:
-        with self._lock:
-            proc = self._proc
-            self._proc = None
-        if proc is not None:
+    def _reap_proc(self, proc: subprocess.Popen[bytes] | None) -> None:
+        if proc is None:
+            return
+        try:
+            if proc.stdin:
+                proc.stdin.close()
+        except Exception:
+            pass
+        try:
+            if proc.stdout:
+                proc.stdout.close()
+        except Exception:
+            pass
+        try:
+            proc.terminate()
+            proc.wait(timeout=0.3)
+        except Exception:
             try:
-                if proc.stdin:
-                    proc.stdin.close()
+                proc.kill()
             except Exception:
                 pass
             try:
-                proc.terminate()
-                proc.wait(timeout=1.0)
+                proc.wait(timeout=0.3)
             except Exception:
-                try:
-                    proc.kill()
-                except Exception:
-                    pass
+                pass
+
+    def _reset_proc(self, proc: subprocess.Popen[bytes] | None) -> None:
+        with self._lock:
+            if self._proc is proc:
+                self._proc = None
+        self._reap_proc(proc)
+
+    def close(self) -> None:
+        self._write_stop.set()
+        try:
+            while True:
+                self._write_q.get_nowait()
+        except queue.Empty:
+            pass
+        with self._lock:
+            proc = self._proc
+            self._proc = None
+            th = self._write_thread
+            self._write_thread = None
+        self._reap_proc(proc)
+        if th is not None and th.is_alive() and th is not threading.current_thread():
+            th.join(timeout=0.5)
         self._play_until = 0.0
 
     def read(self, max_bytes: int, timeout_s: float = 0.05) -> bytes:
@@ -211,28 +257,67 @@ class HwRefCaptureBackend(AudioBackendBase):
         except Exception:
             return b""
 
-    def write(self, pcm24_pcm16: bytes) -> None:
-        if not pcm24_pcm16:
+    def _write_loop(self) -> None:
+        while not self._write_stop.is_set():
+            try:
+                chunk = self._write_q.get(timeout=0.1)
+            except queue.Empty:
+                continue
+            if chunk is None:
+                continue
+            self._write_chunk(chunk)
+
+    def _write_chunk(self, chunk: bytes) -> None:
+        if self._write_stop.is_set():
             return
         with self._lock:
             proc = self._proc
         if proc is None or proc.stdin is None or proc.poll() is not None:
-            if not self.open():
+            if self._write_stop.is_set() or not self.open():
                 return
             with self._lock:
                 proc = self._proc
         if proc is None or proc.stdin is None:
             return
         try:
-            proc.stdin.write(pcm24_pcm16)
+            proc.stdin.write(chunk)
             proc.stdin.flush()
-            dur = len(pcm24_pcm16) / float(OUTPUT_SAMPLE_RATE * 2)
-            self._play_until = max(self._play_until, time.monotonic() + dur)
-        except Exception as exc:
-            logger.debug("o5-hwref-capture write failed: %s", exc)
+        except (BrokenPipeError, OSError, ValueError) as exc:
+            logger.debug("o5-hwref-capture write failed (%s); resetting process", exc)
+            self.last_error = str(exc)
+            self._reset_proc(proc)
+
+    def write(self, pcm24_pcm16: bytes) -> None:
+        if not pcm24_pcm16:
+            return
+        dur = len(pcm24_pcm16) / float(max(1, self.play_rate) * 2)
+        self._play_until = max(self._play_until, time.monotonic() + dur)
+        with self._lock:
+            proc = self._proc
+            alive = proc is not None and proc.poll() is None
+            th_alive = self._write_thread is not None and self._write_thread.is_alive()
+        if not alive or not th_alive:
+            if not self.open():
+                return
+        try:
+            self._write_q.put_nowait(bytes(pcm24_pcm16))
+        except queue.Full:
+            try:
+                self._write_q.get_nowait()
+            except queue.Empty:
+                pass
+            try:
+                self._write_q.put_nowait(bytes(pcm24_pcm16))
+            except queue.Full:
+                pass
 
     def flush(self) -> None:
         should_reopen = self.available
+        try:
+            while True:
+                self._write_q.get_nowait()
+        except queue.Empty:
+            pass
         self.close()
         if should_reopen:
             self.open()
@@ -331,6 +416,8 @@ class SubbandAplayBackend(AudioBackendBase):
             self.last_error = str(exc)
 
     def _ensure_aplay_locked(self) -> None:
+        if self._stop.is_set():
+            return
         if self._aplay_bin is None:
             self._aplay_bin = shutil.which("aplay")
         if self._proc is not None and self._proc.poll() is None:
@@ -370,7 +457,11 @@ class SubbandAplayBackend(AudioBackendBase):
                 continue
             if chunk is None:
                 break
+            if self._stop.is_set():
+                break
             with self._lock:
+                if self._stop.is_set():
+                    break
                 self._ensure_aplay_locked()
                 proc = self._proc
             if proc is None or proc.stdin is None or proc.poll() is not None:
@@ -380,12 +471,21 @@ class SubbandAplayBackend(AudioBackendBase):
                 proc.stdin.flush()
             except Exception:
                 with self._lock:
-                    try:
-                        if self._proc is not None:
-                            self._proc.terminate()
-                    except Exception:
-                        pass
+                    proc = self._proc
                     self._proc = None
+                if proc is not None:
+                    try:
+                        proc.terminate()
+                        proc.wait(timeout=0.3)
+                    except Exception:
+                        try:
+                            proc.kill()
+                        except Exception:
+                            pass
+                        try:
+                            proc.wait(timeout=0.3)
+                        except Exception:
+                            pass
 
     def close(self) -> None:
         self._stop.set()
@@ -393,6 +493,9 @@ class SubbandAplayBackend(AudioBackendBase):
             self._play_q.put_nowait(None)
         except queue.Full:
             pass
+        th = self._play_thread
+        if th is not None and th.is_alive() and th is not threading.current_thread():
+            th.join(timeout=0.5)
         with self._lock:
             proc = self._proc
             self._proc = None
@@ -407,10 +510,14 @@ class SubbandAplayBackend(AudioBackendBase):
                 pass
             try:
                 proc.terminate()
-                proc.wait(timeout=1.0)
+                proc.wait(timeout=0.3)
             except Exception:
                 try:
                     proc.kill()
+                except Exception:
+                    pass
+                try:
+                    proc.wait(timeout=0.3)
                 except Exception:
                     pass
         if rec is not None:
@@ -423,7 +530,6 @@ class SubbandAplayBackend(AudioBackendBase):
             except Exception:
                 pass
         self._play_until = 0.0
-        th = self._play_thread
         self._play_thread = None
         if th is not None and th.is_alive() and th is not threading.current_thread():
             th.join(timeout=1.0)
@@ -478,8 +584,16 @@ class SubbandAplayBackend(AudioBackendBase):
                 pass
             try:
                 proc.terminate()
+                proc.wait(timeout=0.3)
             except Exception:
-                pass
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+                try:
+                    proc.wait(timeout=0.3)
+                except Exception:
+                    pass
 
     def is_playing(self) -> bool:
         if time.monotonic() < self._play_until:

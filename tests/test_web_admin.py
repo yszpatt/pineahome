@@ -587,6 +587,7 @@ class WebAdminTests(unittest.TestCase):
                 {
                     "ai": {
                         "protocol": "chat_completions",
+                        "model": "MiniCPM-V-4.7-35B-A3B",
                         "api_base": "https://api.example.com/v1",
                         "api_key": "ai-csrf-key-321",
                     },

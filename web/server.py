@@ -445,6 +445,16 @@ class WebAdminServer:
         self.modelbest_dir = modelbest_dir
         self.diag_session = diag_session
         self.realtime_connect_fn = realtime_connect_fn
+        if controller is not None and realtime_connect_fn is not None:
+            agent = getattr(controller, "agent", None)
+            if agent is not None and hasattr(agent, "set_ws_connect"):
+                agent.set_ws_connect(realtime_connect_fn)
+            vlm = getattr(controller, "vlm", None)
+            if vlm is not None:
+                try:
+                    vlm.realtime_connect_fn = realtime_connect_fn
+                except Exception:
+                    pass
 
         if controller is not None:
             init_cfg = controller.cfg
@@ -816,6 +826,14 @@ class WebAdminServer:
         signer = None
         if self.controller is not None and not api_key:
             signer = getattr(getattr(self.controller, "vlm", None), "device_signer", None)
+        raw_timeout = body.get("timeout_s")
+        if raw_timeout in (None, ""):
+            timeout_s = float(ai_cfg.get("timeout_s", 12.0) or 12.0)
+        else:
+            try:
+                timeout_s = float(raw_timeout)
+            except (TypeError, ValueError):
+                raise ValueError("timeout_s must be a number")
         return {
             "realtime_url": str(body.get("realtime_url") or ai_cfg.get("realtime_url") or "").strip(),
             "api_base": str(body.get("api_base") or ai_cfg.get("api_base") or "").strip(),
@@ -823,7 +841,7 @@ class WebAdminServer:
             "api_key": api_key,
             "auth_mode": str(ai_cfg.get("auth_mode", "") or "").strip(),
             "device_signer": signer,
-            "timeout_s": float(body.get("timeout_s") or ai_cfg.get("timeout_s", 12.0) or 12.0),
+            "timeout_s": timeout_s,
             "probe_vision": bool(body.get("probe_vision")),
             "protocol_version": str(
                 body.get("protocol_version") or rt_cfg.get("protocol_version", "5") or "5"
@@ -836,7 +854,10 @@ class WebAdminServer:
     def handle_test_realtime(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         cfg = self.get_effective_config()
         ai_cfg = cfg.get("ai", {}) if isinstance(cfg, dict) else {}
-        fields = self._probe_o5_fields(body, ai_cfg)
+        try:
+            fields = self._probe_o5_fields(body, ai_cfg)
+        except (TypeError, ValueError) as exc:
+            return HTTPStatus.BAD_REQUEST, {"ok": False, "error": f"Invalid timeout_s: {exc}"}
         res = probe_o5_realtime(**fields)
         return HTTPStatus.OK, res
 
@@ -847,12 +868,18 @@ class WebAdminServer:
             body.get("protocol") or ai_cfg.get("protocol", "o5_realtime") or "o5_realtime"
         ).strip().lower()
         if protocol == "o5_realtime":
-            fields = self._probe_o5_fields(body, ai_cfg)
+            try:
+                fields = self._probe_o5_fields(body, ai_cfg)
+            except (TypeError, ValueError) as exc:
+                return HTTPStatus.BAD_REQUEST, {"ok": False, "error": f"Invalid timeout_s: {exc}"}
             res = probe_o5_realtime(**fields)
             return HTTPStatus.OK, res
         api_base = str(body.get("api_base") or ai_cfg.get("api_base", "")).strip()
         model = str(body.get("model") or ai_cfg.get("model", "MiniCPM-V-4.7-35B-A3B")).strip()
-        timeout_s = float(body.get("timeout_s") or ai_cfg.get("timeout_s", 12.0))
+        try:
+            timeout_s = float(body.get("timeout_s") or ai_cfg.get("timeout_s", 12.0))
+        except (TypeError, ValueError):
+            return HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Invalid timeout_s: timeout_s must be a number"}
         api_key = self._resolve_draft_secret(body, "api_key", "ai", "api_key", "clear_api_key")
         auth_mode = str(ai_cfg.get("auth_mode", "")).strip()
         signer = self.controller.vlm.device_signer if (self.controller is not None and not api_key) else None
@@ -1021,6 +1048,9 @@ class WebAdminServer:
             arming_mode,
             "qa",
         )
+        protocol = str(
+            (cfg.get("ai") or {}).get("protocol", "o5_realtime") or "o5_realtime"
+        ).strip().lower()
         try:
             res = ctrl.agent.handle_text(question)
         except Exception as exc:
@@ -1030,6 +1060,8 @@ class WebAdminServer:
             "reply": res.reply,
             "handled": bool(res.handled),
             "mode": res.mode,
+            "protocol": protocol,
+            "cloud_route": "o5_realtime_ws" if protocol == "o5_realtime" else "http_chat_completions",
             "actions": list(res.actions or []),
             "needs_confirmation": bool(res.needs_confirmation),
             "arming_mode": arming_mode,

@@ -175,7 +175,7 @@ class O5CodecTests(unittest.TestCase):
         self.assertEqual(msg["type"], "session.init")
         p = msg["payload"]
         self.assertEqual(p["system_prompt"], "你是助手")
-        self.assertEqual(p["mode"], "omni")
+        self.assertEqual(p["mode"], "full_duplex")
         self.assertEqual(p["omniMode"], "video")
         self.assertEqual(p["voice"], DEFAULT_VOICE)
         self.assertEqual(p["protocolVersion"], "5")
@@ -187,6 +187,7 @@ class O5CodecTests(unittest.TestCase):
         codec4 = O5ProtocolCodec("4")
         msg4 = codec4.build_session_init("hi", generate_audio=True, protocol_version="4")
         self.assertEqual(msg4["payload"]["protocolVersion"], "4")
+        self.assertEqual(msg4["payload"]["mode"], "full_duplex")
 
     def test_input_append_silent_unit_and_frames(self) -> None:
         codec = O5ProtocolCodec("5")

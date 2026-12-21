@@ -315,7 +315,7 @@ class VoiceAndIntentTests(unittest.TestCase):
         sofa_cfg = deep_merge(
             self.cfg,
             {
-                "ai": {"api_base": "https://api.example.com/v1", "api_key": "k-test"},
+                "ai": {"protocol": "chat_completions", "model": "MiniCPM-V-4.7-35B-A3B", "api_base": "https://api.example.com/v1", "api_key": "k-test"},
                 "rooms": [
                     {
                         "id": "living_room",
@@ -353,7 +353,7 @@ class VoiceAndIntentTests(unittest.TestCase):
         cfg_off = deep_merge(
             self.cfg,
             {
-                "ai": {"api_base": "https://api.example.com/v1", "api_key": "k-test"},
+                "ai": {"protocol": "chat_completions", "model": "MiniCPM-V-4.7-35B-A3B", "api_base": "https://api.example.com/v1", "api_key": "k-test"},
                 "vision": {"privacy": {"cloud_upload_policy": "off"}},
             },
         )
@@ -376,6 +376,8 @@ class VoiceAndIntentTests(unittest.TestCase):
             self.cfg,
             {
                 "ai": {
+                    "protocol": "chat_completions",
+                    "model": "MiniCPM-V-4.7-35B-A3B",
                     "api_base": "https://api.example.com/v1",
                     "api_key": "k-test",
                     "capabilities": {
@@ -454,7 +456,7 @@ class VoiceAndIntentTests(unittest.TestCase):
     def test_recent_event_timeline_injected_into_llm_system_prompt(self) -> None:
         cfg_llm = deep_merge(
             self.cfg,
-            {"ai": {"api_base": "https://api.example.com/v1", "api_key": "k-test"}},
+            {"ai": {"protocol": "chat_completions", "model": "MiniCPM-V-4.7-35B-A3B", "api_base": "https://api.example.com/v1", "api_key": "k-test"}},
         )
         event_store = VisionEventStore(":memory:")
         event_store.record_event(

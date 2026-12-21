@@ -7,6 +7,7 @@ import io
 import logging
 import os
 from pathlib import Path
+import re
 import time
 from typing import Any
 
@@ -319,11 +320,21 @@ def test_llm_connection(
                 pass
 
 
+_REDACT_BEARER_RE = re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]+")
+_REDACT_SK_RE = re.compile(r"\bsk-[A-Za-z0-9._-]{4,}")
+_REDACT_SIGNATURE_RE = re.compile(
+    r"(?i)\b(Signature(?:-Input)?\s*[=:]\s*)[^\s,;]+"
+)
+
+
 def _redact_error_text(text: Any, secret: str = "") -> str:
     msg = str(text or "")
     key = str(secret or "").strip()
     if key:
         msg = msg.replace(key, "***")
+    msg = _REDACT_BEARER_RE.sub("Bearer ***", msg)
+    msg = _REDACT_SK_RE.sub("sk-***", msg)
+    msg = _REDACT_SIGNATURE_RE.sub(r"\1***", msg)
     return msg
 
 
@@ -462,7 +473,7 @@ def probe_o5_realtime(
                 tools=None,
                 generate_audio=False,
                 voice=str(voice or DEFAULT_VOICE),
-                mode="omni",
+                mode="full_duplex",
                 omni_mode=str(omni_mode or ("video" if probe_vision else "audio")),
                 input_mode="full_duplex",
                 protocol_version=resolved_pv,
@@ -493,6 +504,7 @@ def probe_o5_realtime(
                 media = codec.build_input_append(SILENT_UNIT_16K, [probe_jpeg], force_listen=False)
                 await ws_send_json(ws, media)
                 last_text_ts: float | None = None
+                vision_error: tuple[str, str] | None = None
                 while time.monotonic() < deadline:
                     now = time.monotonic()
                     wait_for = deadline - now
@@ -513,7 +525,13 @@ def probe_o5_realtime(
                         if piece:
                             text_parts.append(piece)
                             last_text_ts = time.monotonic()
-                    elif name in ("ListenEvent", "DoneEvent", "ClosedEvent", "ErrorEvent"):
+                    elif name == "ErrorEvent":
+                        vision_error = (
+                            str(getattr(ev, "code", "") or "server_error"),
+                            str(getattr(ev, "message", "") or "服务端返回错误"),
+                        )
+                        break
+                    elif name in ("ListenEvent", "DoneEvent", "ClosedEvent"):
                         break
                     elif name == "ToolCallEvent":
                         break
@@ -521,6 +539,13 @@ def probe_o5_realtime(
                 result["reply"] = reply
                 if not result.get("latency_ms"):
                     result["latency_ms"] = round((time.monotonic() - t0) * 1000.0, 1)
+                if vision_error is not None:
+                    result["ok"] = False
+                    result["error_code"] = vision_error[0]
+                    result["error"] = _redact_error_text(
+                        f"o5 视觉探测失败: {vision_error[1]}", key
+                    )
+                    return
             result["ok"] = True
             mode_label = "API Key" if key else "ModelBest 设备签名"
             if probe_vision:
@@ -542,7 +567,7 @@ def probe_o5_realtime(
                 except Exception:
                     pass
             try:
-                await ctx.__aexit__(None, None, None)
+                await asyncio.wait_for(ctx.__aexit__(None, None, None), timeout=1.0)
             except Exception:
                 pass
             if ws is not None:

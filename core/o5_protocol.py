@@ -58,6 +58,23 @@ PLACEHOLDER_JPEG_1X1 = PLACEHOLDER_JPEG_BYTES
 
 VALID_PROTOCOL_VERSIONS = frozenset({"3", "4", "5", "auto"})
 VALID_OMNI_MODES = frozenset({"video", "audio"})
+O5_REALTIME_MODE = "full_duplex"
+# llama.cpp-omni backend only accepts `mode="full_duplex"`; map legacy/omni
+# values compatibly so session.init never sends `omni`/`video`/`audio`.
+O5_MODE_ALIASES = frozenset({"omni", "video", "audio"})
+
+
+def normalize_o5_mode(value: Any, default: str = O5_REALTIME_MODE) -> str:
+    if value is None:
+        return default
+    text = str(value).strip().lower()
+    if not text:
+        return default
+    if text in ("full_duplex", "full-duplex"):
+        return O5_REALTIME_MODE
+    if text in O5_MODE_ALIASES:
+        return O5_REALTIME_MODE
+    return default
 
 
 def normalize_protocol_version(value: Any, default: str = "5") -> str:
@@ -315,7 +332,7 @@ class O5ProtocolCodec:
         tools: list[dict[str, Any]] | None = None,
         generate_audio: bool = True,
         voice: str = DEFAULT_VOICE,
-        mode: str = "omni",
+        mode: str = O5_REALTIME_MODE,
         omni_mode: str = "video",
         input_mode: str = "fc_duplex",
         protocol_version: str | None = None,
@@ -334,7 +351,7 @@ class O5ProtocolCodec:
             config.update(config_extra)
         payload: dict[str, Any] = {
             "system_prompt": str(system_prompt or ""),
-            "mode": str(mode or "omni"),
+            "mode": normalize_o5_mode(mode),
             "omniMode": str(omni_mode or "video"),
             "voice": voice_str,
             "tts_prompt_audio": voice_str,
@@ -671,6 +688,15 @@ def default_ws_connect(url: str, **kwargs: Any) -> Any:
     return websockets.connect(url, **kwargs)
 
 
+def _is_signature_mismatch_typeerror(exc: TypeError) -> bool:
+    msg = str(exc)
+    return (
+        "unexpected keyword argument" in msg
+        or "got multiple values for keyword argument" in msg
+        or "takes no keyword arguments" in msg
+    )
+
+
 @asynccontextmanager
 async def open_o5_ws(
     url: str,
@@ -686,11 +712,15 @@ async def open_o5_ws(
     cm: Any = None
     try:
         cm = fn(url, **kwargs)
-    except TypeError:
+    except TypeError as exc:
+        if not _is_signature_mismatch_typeerror(exc):
+            raise
         try:
             cm = fn(url, **fallback_kwargs) if fallback_kwargs else fn(url)
-        except TypeError:
-            cm = fn(url)
+        except TypeError as exc2:
+            if _is_signature_mismatch_typeerror(exc2):
+                raise
+            raise
     except Exception:
         raise
     # websockets.connect returns an object that is both awaitable and an async CM.

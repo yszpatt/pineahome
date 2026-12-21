@@ -37,7 +37,10 @@ def render_voice_overlay(
 
     phase = str(vs.get("phase", "idle"))
     is_realtime = str(vs.get("mode", "")) == "realtime" or bool(vs.get("realtime"))
-    is_degraded = bool(vs.get("degraded")) or str(vs.get("status", "")) == "degraded"
+    is_degraded = bool(vs.get("degraded")) or (
+        str(vs.get("status", "")) == "degraded"
+        and str(vs.get("mode", "")) != "realtime"
+    )
     labels = {
         "idle": "实时对话中 · 点击结束" if is_realtime else "语音控制",
         "connecting": "正在连接 o5 实时对话...",

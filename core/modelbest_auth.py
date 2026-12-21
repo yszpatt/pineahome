@@ -92,7 +92,7 @@ class ModelBestDeviceSigner:
             "GET",
             https_url,
             api_key=self._api_key,
-            sign_query="?" + query,
+            sign_query=("?" + query) if query else "",
         )
         return dict(signed.headers)
 
@@ -203,7 +203,7 @@ def build_realtime_ws_url(
     model: str = "minicpm-o5-realtime",
     omni_mode: str = "video",
     protocol_version: str = "5",
-    mode: str = "omni",
+    mode: str = "full_duplex",
 ) -> str:
     """Return the realtime WebSocket URL with the target model query parameter.
 

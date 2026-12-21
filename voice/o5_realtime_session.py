@@ -32,6 +32,7 @@ from core.o5_protocol import (
     TextDeltaEvent,
     ToolCallEvent,
     UNIT_BYTES_16K_PCM16,
+    normalize_o5_mode,
     normalize_protocol_version,
     open_o5_ws,
     pad_audio_unit_16k,
@@ -333,7 +334,7 @@ class O5RealtimeSession:
         rt = _rt_cfg(cfg)
         self.protocol_version = normalize_protocol_version(rt.get("protocol_version", "5"), "5")
         self.omni_mode = str(rt.get("omni_mode", "video") or "video").strip().lower()
-        self.mode = str(rt.get("mode", "omni") or "omni").strip().lower()
+        self.mode = normalize_o5_mode(rt.get("mode", "full_duplex"), "full_duplex")
         self.input_mode = str(rt.get("input_mode", "fc_duplex") or "fc_duplex").strip().lower()
         self.voice = str(rt.get("voice", "builtin:ref_minicpm_signature_fix.wav") or "")
         self.enable_video = bool(rt.get("enable_video", True))
@@ -374,6 +375,7 @@ class O5RealtimeSession:
         self._privacy_was_on = False
         self._last_barge_flush = -10.0
         self._force_listen_next = False
+        self._tool_tasks: set[asyncio.Task[Any]] = set()
         self._started_lock = threading.Lock()
 
     # ---------------- public lifecycle ----------------
@@ -493,6 +495,32 @@ class O5RealtimeSession:
                 except Exception:
                     return False
         return True
+
+    def _refund_budget(self) -> None:
+        """Best-effort rollback of a pre-deducted budget unit when connect/handshake fails."""
+        if self._budget_guard is not None:
+            for name in ("refund_budget", "refund", "release_budget"):
+                fn = getattr(self._budget_guard, name, None)
+                if callable(fn):
+                    try:
+                        fn()
+                        return
+                    except Exception:
+                        pass
+            logger.debug("budget_guard refund unavailable; pre-deducted unit kept")
+            return
+        client = self.vlm_client
+        if client is None:
+            return
+        for name in ("refund_budget", "_refund_budget", "release_budget"):
+            fn = getattr(client, name, None)
+            if callable(fn):
+                try:
+                    fn()
+                    return
+                except Exception:
+                    pass
+        logger.debug("vlm_client refund unavailable; pre-deducted unit kept")
 
     def _thread_main(self) -> None:
         wake_paused = False
@@ -622,6 +650,35 @@ class O5RealtimeSession:
             await ws_send_json(ws, msg)
         except Exception as exc:
             logger.debug("o5 tool result send failed: %s", exc)
+
+    def _schedule_tool_call(self, ws: Any, ev: ToolCallEvent) -> None:
+        task = asyncio.create_task(self._handle_tool_call(ws, ev))
+        self._tool_tasks.add(task)
+        task.add_done_callback(self._tool_tasks.discard)
+
+    async def _handle_tool_call(self, ws: Any, ev: ToolCallEvent) -> None:
+        try:
+            res = await asyncio.wait_for(
+                asyncio.to_thread(self._execute_tool_sync, ev),
+                timeout=TOOL_CALL_TIMEOUT_S,
+            )
+        except asyncio.TimeoutError:
+            logger.warning("o5 tool call timeout after %.1fs: %s", TOOL_CALL_TIMEOUT_S, ev.name)
+            res = {"ok": False, "error": "tool_timeout"}
+        except Exception as exc:
+            res = {"ok": False, "error": str(exc)}
+        self.tools_executed.append(
+            {"tool_call_id": ev.tool_call_id, "name": ev.name, "arguments": ev.arguments, "result": res}
+        )
+        if self._on_tool_call is not None:
+            try:
+                self._on_tool_call(ev, res)
+            except Exception:
+                pass
+        await self._send_tool_result(ws, ev, res)
+        if self.state == "thinking":
+            self._set_state("listening")
+        self._note_activity()
 
     async def _receiver_loop(self, ws: Any, ready_evt: asyncio.Event) -> None:
         recv_task: asyncio.Task[Any] | None = None
@@ -785,19 +842,7 @@ class O5RealtimeSession:
                 except Exception:
                     pass
             self._note_activity()
-            res = await asyncio.to_thread(self._execute_tool_sync, ev)
-            self.tools_executed.append(
-                {"tool_call_id": ev.tool_call_id, "name": ev.name, "arguments": ev.arguments, "result": res}
-            )
-            if self._on_tool_call is not None:
-                try:
-                    self._on_tool_call(ev, res)
-                except Exception:
-                    pass
-            await self._send_tool_result(ws, ev, res)
-            if self.state == "thinking":
-                self._set_state("listening")
-            self._note_activity()
+            self._schedule_tool_call(ws, ev)
             return
         if isinstance(ev, ErrorEvent):
             self._mark_failure(ev.code or "server_error", ev.message or "服务端返回错误")
@@ -922,6 +967,21 @@ class O5RealtimeSession:
                 self._request_async_stop("max_session_s")
                 return
             if (
+                self.state == "speaking"
+                and not playing
+                and self.idle_timeout_s > 0
+                and (now - self._last_activity_ts) >= self.idle_timeout_s
+            ):
+                logger.debug("speaking state stalled without playback; falling back to listening")
+                self._set_state("listening")
+                self._force_listen_next = True
+                if self.store is not None:
+                    try:
+                        self.store.update_voice(phase="listening")
+                    except Exception:
+                        pass
+                now = self._clock()
+            if (
                 self.idle_timeout_s > 0
                 and self.state in ("listening", "ready", "thinking")
                 and not playing
@@ -954,11 +1014,13 @@ class O5RealtimeSession:
             self._mark_failure("budget_exhausted", "今日对话预算已用尽")
             self.outcome = "failed"
             return
+        budget_charged = True
         try:
             ws_url, headers, auth_label, pv = resolve_o5_ws_target(
                 self.cfg, device_signer=self.device_signer
             )
         except Exception as exc:
+            self._refund_budget()
             self.outcome = "failed"
             self.error_code = getattr(exc, "code", "unconfigured")
             self.last_error = str(exc)
@@ -1099,14 +1161,27 @@ class O5RealtimeSession:
                     pass
             if ws is not None:
                 try:
-                    await stream_ctx.__aexit__(None, None, None)
+                    await asyncio.wait_for(
+                        stream_ctx.__aexit__(None, None, None), timeout=1.0
+                    )
                 except Exception:
                     pass
                 try:
                     await ws_close_quietly(ws, timeout_s=1.0)
                 except Exception:
                     pass
+            if budget_charged and not self.was_ready:
+                self._refund_budget()
             self._ws = None
+            for task in list(self._tool_tasks):
+                if not task.done():
+                    task.cancel()
+            for task in list(self._tool_tasks):
+                try:
+                    await task
+                except BaseException:
+                    pass
+            self._tool_tasks.clear()
             for task in (receiver_task, sender_task, monitor_task):
                 if task is not None and not task.done():
                     task.cancel()
@@ -1291,7 +1366,7 @@ class O5OneShotVisionClient:
                 tools=None,
                 generate_audio=bool(generate_audio),
                 voice=str(rt.get("voice", "builtin:ref_minicpm_signature_fix.wav") or ""),
-                mode="omni",
+                mode="full_duplex",
                 omni_mode=omni_mode,
                 input_mode="full_duplex",
                 protocol_version=pv,
@@ -1373,7 +1448,9 @@ class O5OneShotVisionClient:
                 except Exception:
                     pass
             try:
-                await stream_ctx.__aexit__(None, None, None)
+                await asyncio.wait_for(
+                    stream_ctx.__aexit__(None, None, None), timeout=1.0
+                )
             except Exception:
                 pass
             if ws is not None:

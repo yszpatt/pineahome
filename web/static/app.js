@@ -470,7 +470,7 @@
     });
     const rt = ai.realtime || (ai.realtime = {
       enabled: true,
-      mode: "omni",
+      mode: "full_duplex",
       omni_mode: "video",
       input_mode: "fc_duplex",
       protocol_version: "5",
@@ -608,6 +608,13 @@
               <span><strong>失败自动降级传统语音</strong></span>
               <input id="ai-rt-fallback" type="checkbox" ${rt.fallback_to_legacy_voice !== false ? "checked" : ""} />
             </label>
+            <div class="field">
+              <label for="ai-rt-mode">会话模式 (mode)</label>
+              <select id="ai-rt-mode">
+                <option value="full_duplex" ${rt.mode !== "omni" ? "selected" : ""}>full_duplex — llama.cpp-omni 唯一支持（推荐）</option>
+                <option value="omni" ${rt.mode === "omni" ? "selected" : ""}>omni — 旧配置兼容（保存/连接自动映射为 full_duplex）</option>
+              </select>
+            </div>
             <div class="field">
               <label for="ai-rt-omni-mode">交互模态 (omni_mode)</label>
               <select id="ai-rt-omni-mode">
@@ -755,6 +762,7 @@
     $("ai-rt-enable-video").addEventListener("change", (e) => { rt.enable_video = e.target.checked; markDirty(); });
     $("ai-rt-fallback").addEventListener("change", (e) => { rt.fallback_to_legacy_voice = e.target.checked; markDirty(); });
     $("ai-rt-omni-mode").addEventListener("change", (e) => { rt.omni_mode = e.target.value; markDirty(); });
+    $("ai-rt-mode").addEventListener("change", (e) => { rt.mode = e.target.value; markDirty(); });
     $("ai-rt-input-mode").addEventListener("change", (e) => { rt.input_mode = e.target.value; markDirty(); });
     $("ai-rt-proto-ver").addEventListener("change", (e) => { rt.protocol_version = e.target.value; markDirty(); });
     $("ai-rt-voice").addEventListener("input", (e) => { rt.voice = e.target.value.trim(); markDirty(); });

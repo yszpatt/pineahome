@@ -271,6 +271,14 @@ class VLMClient:
         """Atomically consume one VLM call from today's budget if allowed."""
         return self._consume_budget(priority)
 
+    def refund_budget(self, n: int = 1) -> None:
+        """Return unused budget units (e.g. after a failed o5 WS connect)."""
+        with self._lock:
+            today = date.today().isoformat()
+            if today != self._budget_date:
+                return
+            self._calls_today = max(0, self._calls_today - max(0, int(n)))
+
     def _consume_budget(self, priority: int = 1) -> bool:
         with self._lock:
             today = date.today().isoformat()

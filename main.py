@@ -450,6 +450,7 @@ class PineaHomeController:
             phase="listening",
             mode=mode,
             degraded=False,
+            status="",
             mic_db=-60.0,
             transcript="",
             reply="",
@@ -501,7 +502,14 @@ class PineaHomeController:
             rt_cfg = {}
         fallback = bool(rt_cfg.get("fallback_to_legacy_voice", True))
         self.realtime_state = "connecting"
-        self.store.update_voice(mode="realtime", phase="connecting", error="", reply="")
+        self.store.update_voice(
+            mode="realtime",
+            phase="connecting",
+            degraded=False,
+            status="",
+            error="",
+            reply="",
+        )
         session: Any = None
         try:
             session = self._create_realtime_session()

@@ -10,6 +10,7 @@ from typing import Any
 import yaml
 
 from core.modelbest_auth import DEFAULT_MODELBEST_CFG_DIR, is_bound
+from core.o5_protocol import O5_MODE_ALIASES, normalize_o5_mode
 
 APP_DIR = Path(__file__).resolve().parent
 DEFAULT_PICOCLAW_DIR = Path("/root/.picoclaw")
@@ -29,7 +30,7 @@ VALID_MAX_TOKENS_FIELDS = frozenset({"max_tokens", "max_completion_tokens"})
 VALID_HA_NOTIFY_SEVERITIES = frozenset({"off", "info", "warning", "alert"})
 VALID_AI_PROTOCOLS = frozenset({"o5_realtime", "chat_completions"})
 VALID_O5_PROTOCOL_VERSIONS = frozenset({"3", "4", "5", "auto"})
-VALID_O5_MODES = frozenset({"omni"})
+VALID_O5_MODES = frozenset({"full_duplex"})
 VALID_O5_OMNI_MODES = frozenset({"video", "audio"})
 VALID_O5_INPUT_MODES = frozenset({"fc_duplex", "full_duplex"})
 VALID_ECHO_MODES = frozenset(
@@ -41,6 +42,7 @@ PHASE1_DEFAULTS: dict[str, Any] = {
         "protocol": "o5_realtime",
         "realtime_url": "wss://api.modelbest.cn/v1/realtime",
         "model": "minicpm-o5-realtime",
+        "fallback_http_model": "MiniCPM-V-4.7-35B-A3B",
         "budget_reserve_pct": 20,
         "capabilities": {
             "multi_image": True,
@@ -52,7 +54,7 @@ PHASE1_DEFAULTS: dict[str, Any] = {
         },
         "realtime": {
             "enabled": True,
-            "mode": "omni",
+            "mode": "full_duplex",
             "omni_mode": "video",
             "input_mode": "fc_duplex",
             "protocol_version": "5",
@@ -182,6 +184,8 @@ def _normalize_phase1_fields(cfg: dict[str, Any]) -> dict[str, Any]:
         ai_cfg["realtime_url"] = str(
             ai_cfg.get("realtime_url", "wss://api.modelbest.cn/v1/realtime") or ""
         ).strip()
+        fb_raw = ai_cfg.get("fallback_http_model", "MiniCPM-V-4.7-35B-A3B")
+        ai_cfg["fallback_http_model"] = "" if fb_raw is None else str(fb_raw).strip()
         rt_defaults = PHASE1_DEFAULTS["ai"]["realtime"]
         rt = ai_cfg.get("realtime")
         if not isinstance(rt, dict):
@@ -192,7 +196,12 @@ def _normalize_phase1_fields(cfg: dict[str, Any]) -> dict[str, Any]:
                 if dk not in rt or rt.get(dk) is None:
                     rt[dk] = deepcopy(dv)
         rt["enabled"] = _coerce_bool(rt.get("enabled", True), True)
-        rt["mode"] = str(rt.get("mode", "omni") or "omni").strip().lower()
+        rt_mode_raw = str(rt.get("mode", "full_duplex") or "full_duplex").strip().lower()
+        rt["mode"] = (
+            normalize_o5_mode(rt_mode_raw)
+            if (rt_mode_raw in VALID_O5_MODES or rt_mode_raw in O5_MODE_ALIASES or rt_mode_raw in ("", "full-duplex"))
+            else rt_mode_raw
+        )
         rt["omni_mode"] = str(rt.get("omni_mode", "video") or "video").strip().lower()
         rt["input_mode"] = str(
             rt.get("input_mode", "fc_duplex") or "fc_duplex"
@@ -589,9 +598,11 @@ def validate_config(cfg: dict[str, Any]) -> list[str]:
             raise ValueError(f"ai.protocol must be one of {sorted(VALID_AI_PROTOCOLS)}")
         rt_cfg = ai_cfg.get("realtime")
         if isinstance(rt_cfg, dict):
-            rt_mode = str(rt_cfg.get("mode", "omni")).strip().lower()
-            if rt_mode not in VALID_O5_MODES:
-                raise ValueError(f"ai.realtime.mode must be one of {sorted(VALID_O5_MODES)}")
+            rt_mode = str(rt_cfg.get("mode", "full_duplex")).strip().lower()
+            if rt_mode not in VALID_O5_MODES and rt_mode not in O5_MODE_ALIASES:
+                raise ValueError(
+                    "ai.realtime.mode must be 'full_duplex' (legacy 'omni' is auto-mapped)"
+                )
             omni_mode = str(rt_cfg.get("omni_mode", "video")).strip().lower()
             if omni_mode not in VALID_O5_OMNI_MODES:
                 raise ValueError(
@@ -616,9 +627,9 @@ def validate_config(cfg: dict[str, Any]) -> list[str]:
                 try:
                     vval = float(rt_cfg.get(vkey, 0.65 if vkey == "output_volume" else 1.0))
                 except (TypeError, ValueError):
-                    raise ValueError(f"ai.realtime.{vkey} must be a number between 0 and 1")
+                    raise ValueError(f"ai.realtime.{vkey} must be a number between 0 and 100")
                 if vval < 0.0 or vval > 100.0:
-                    raise ValueError(f"ai.realtime.{vkey} must be between 0 and 1")
+                    raise ValueError(f"ai.realtime.{vkey} must be between 0 and 100")
             try:
                 gate_tail = int(float(rt_cfg.get("gate_tail_ms", 200)))
             except (TypeError, ValueError):
