@@ -1786,7 +1786,8 @@
           model: ai.model,
           timeout_s: ai.timeout_s,
           api_key: state.secretInputs["ai.api_key"],
-          clear_api_key: state.clearSecrets.has("ai.api_key")
+          clear_api_key: state.clearSecrets.has("ai.api_key"),
+          capabilities: ai.capabilities || {}
         };
         if (extraBody && typeof extraBody === "object") {
           body = Object.assign(body, extraBody);

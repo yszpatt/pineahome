@@ -135,7 +135,7 @@ class VisionRulesAndVLMTests(unittest.TestCase):
 
         vlm = VLMClient(ai_cfg, session=sess, device_signer=signer)
         self.assertTrue(vlm.configured)
-        dec = vlm.verify_frame(b"jpegdata", "check")
+        dec = vlm.verify_frame(b"jpegdata", "check", task_type="qa")
         self.assertFalse(dec.degraded)
         self.assertEqual(dec.summary, "无人")
         signer.sign_post.assert_called_once()
@@ -260,6 +260,73 @@ class VisionRulesAndVLMTests(unittest.TestCase):
         ok_off, reason_off = is_cloud_upload_allowed(cloud, off_cfg, "home", "qa")
         self.assertFalse(ok_off)
         self.assertEqual(reason_off, "policy_off")
+
+    def test_analyze_scene_self_checks_cloud_policy_and_skips_budget_http(self) -> None:
+        cfg_off = deep_merge(
+            self.cfg,
+            {
+                "ai": {
+                    "api_base": "https://api.example.com/v1",
+                    "api_key": "k",
+                    "daily_vlm_budget": 10,
+                },
+                "vision": {"privacy": {"cloud_upload_policy": "off"}},
+            },
+        )
+        sess = MagicMock()
+        vlm = VLMClient(cfg_off, session=sess)
+        dec = vlm.analyze_scene([("f", b"img")], "check", task_type="qa")
+        self.assertTrue(dec.degraded)
+        self.assertEqual(dec.reason, "policy_off")
+        sess.post.assert_not_called()
+        self.assertEqual(vlm.calls_today(), 0)
+
+        # apply_config() refreshes the stored policy config under lock.
+        cfg_allow = deep_merge(
+            cfg_off,
+            {
+                "vision": {"privacy": {"cloud_upload_policy": "ask_only"}},
+                "ai": {"api_base": "http://192.168.9.10:8000/v1"},
+            },
+        )
+        resp = MagicMock()
+        resp.json.return_value = {
+            "choices": [{"message": {"content": '{"confirmed": true, "summary": "ok", "speech": ""}'}}]
+        }
+        resp.raise_for_status.return_value = None
+        sess.post.return_value = resp
+        vlm.apply_config(cfg_allow)
+        dec2 = vlm.analyze_scene([("f", b"img")], "check", task_type="qa")
+        self.assertFalse(dec2.degraded)
+        sess.post.assert_called_once()
+
+    def test_is_lan_endpoint_ipv4_mapped_ipv6(self) -> None:
+        from vision.vlm_client import is_lan_endpoint
+
+        self.assertTrue(is_lan_endpoint("http://[::ffff:192.168.9.57]:8000/v1"))
+        self.assertTrue(is_lan_endpoint("http://[::ffff:127.0.0.1]:8000/v1"))
+        self.assertTrue(is_lan_endpoint("::ffff:192.168.9.57"))
+        self.assertTrue(is_lan_endpoint("[::ffff:192.168.9.57]"))
+        self.assertFalse(is_lan_endpoint("http://[::ffff:8.8.8.8]:8000/v1"))
+        allowed, reason = is_cloud_upload_allowed(
+            "http://[::ffff:192.168.9.57]:8000/v1", self.cfg, "home", "alert_verify"
+        )
+        self.assertTrue(allowed)
+        self.assertEqual(reason, "lan_local")
+
+    def test_integer_budget_reserve_boundary(self) -> None:
+        vlm, _sess = self._mock_vlm({"daily_vlm_budget": 3, "budget_reserve_pct": 50})
+        # low_limit = (3 * 50) // 100 = 1
+        self.assertFalse(
+            vlm.analyze_scene([("f", b"img")], "digest", task_type="change_digest", priority=2).degraded
+        )
+        blocked = vlm.analyze_scene([("f", b"img")], "digest", task_type="change_digest", priority=2)
+        self.assertTrue(blocked.degraded)
+        self.assertEqual(blocked.reason, "budget_exhausted")
+        self.assertFalse(
+            vlm.analyze_scene([("f", b"img")], "alert", task_type="alert_verify", priority=1).degraded
+        )
+        self.assertEqual(vlm.calls_today(), 2)
 
 
 if __name__ == "__main__":

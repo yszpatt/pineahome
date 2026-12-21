@@ -4,6 +4,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest.mock import MagicMock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
@@ -80,6 +81,20 @@ class EventStoreTests(unittest.TestCase):
             self.assertEqual(store.list_events(limit=10), [])
         finally:
             store.close()
+
+    def test_ensure_conn_closes_connection_on_schema_failure(self) -> None:
+        store = VisionEventStore(":memory:")
+        fake_conn = MagicMock()
+        fake_conn.execute.side_effect = [
+            None,  # PRAGMA journal_mode
+            None,  # PRAGMA synchronous
+            RuntimeError("schema failure"),
+        ]
+        with patch("vision.event_store.sqlite3.connect", return_value=fake_conn):
+            with self.assertRaises(RuntimeError):
+                store.record_event("rule_trigger", "r", "info", "t", "s")
+        fake_conn.close.assert_called_once()
+        self.assertIsNone(store._conn)
 
     def test_file_backend_persists_across_restart_without_images(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

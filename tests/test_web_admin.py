@@ -66,9 +66,11 @@ def _http_call(
 ) -> tuple[int, dict[str, str], bytes]:
     raw_body = json.dumps(body).encode("utf-8") if body is not None else None
     req = Request(url, data=raw_body, method=method)
-    if raw_body is not None:
+    provided_headers = headers or {}
+    has_ctype = any(k.lower() == "content-type" for k in provided_headers)
+    if raw_body is not None and not has_ctype:
         req.add_header("Content-Type", "application/json")
-    for k, v in (headers or {}).items():
+    for k, v in provided_headers.items():
         req.add_header(k, v)
     try:
         with urlopen(req, timeout=5) as resp:
@@ -557,6 +559,146 @@ class WebAdminTests(unittest.TestCase):
                 self.assertEqual(st_ok_snap, 200)
                 self.assertIn("image/jpeg", hdrs.get("content-type", ""))
                 self.assertEqual(jpeg[:2], b"\xff\xd8")
+            finally:
+                srv.stop()
+                ctrl.close()
+
+    def test_csrf_origin_content_type_and_vision_ask_policy_end_to_end(self) -> None:
+        from unittest.mock import MagicMock
+
+        def raw_call(url: str, method: str, body: bytes | None, headers: dict[str, str]):
+            req = Request(url, data=body, method=method)
+            for k, v in headers.items():
+                req.add_header(k, v)
+            try:
+                with urlopen(req, timeout=5) as resp:
+                    return resp.status, {k.lower(): v for k, v in resp.headers.items()}, resp.read()
+            except HTTPError as err:
+                try:
+                    return err.code, {k.lower(): v for k, v in err.headers.items()}, err.read()
+                finally:
+                    err.close()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self._make_temp_cfg_dir(
+                tmp,
+                {
+                    "ai": {
+                        "api_base": "https://api.example.com/v1",
+                        "api_key": "ai-csrf-key-321",
+                    },
+                    "vision": {"privacy": {"cloud_upload_policy": "off"}},
+                    "home_assistant": {"token": "ha-csrf-tok-321"},
+                },
+            )
+            cfg = load_config(root, picoclaw_dir=None, modelbest_dir=None)
+            ctrl = PineaHomeController(cfg, base_dir=root)
+            fake_sess = _FakeDiagSession()
+            srv = WebAdminServer(
+                ctrl,
+                base_dir=root,
+                host="127.0.0.1",
+                port=0,
+                picoclaw_dir=None,
+                modelbest_dir=None,
+                diag_session=fake_sess,
+            )
+            port = srv.start()
+            base = f"http://127.0.0.1:{port}"
+            try:
+                # Non-JSON write request rejected with 415.
+                st_ctype, _, _ = raw_call(
+                    f"{base}/api/vision/arm",
+                    "POST",
+                    b'{"arming_mode":"away"}',
+                    {"Content-Type": "text/plain"},
+                )
+                self.assertEqual(st_ctype, 415)
+
+                # Cross-site Origin rejected with 403.
+                st_origin, _, _ = _http_call(
+                    f"{base}/api/vision/arm",
+                    method="POST",
+                    body={"arming_mode": "away"},
+                    headers={"Origin": "http://evil.example"},
+                )
+                self.assertEqual(st_origin, 403)
+                self.assertEqual(ctrl.store.snapshot()["vision_status"]["arming_mode"], "home")
+
+                # Same-origin Origin and JSON charset suffix are accepted.
+                st_same, _, _ = _http_call(
+                    f"{base}/api/vision/arm",
+                    method="POST",
+                    body={"arming_mode": "night"},
+                    headers={"Origin": f"http://127.0.0.1:{port}"},
+                )
+                self.assertEqual(st_same, 200)
+                self.assertEqual(ctrl.store.snapshot()["vision_status"]["arming_mode"], "night")
+                st_charset, _, _ = raw_call(
+                    f"{base}/api/vision/arm",
+                    "POST",
+                    b'{"arming_mode":"away"}',
+                    {"Content-Type": "application/json; charset=utf-8"},
+                )
+                self.assertEqual(st_charset, 200)
+                self.assertEqual(ctrl.store.snapshot()["vision_status"]["arming_mode"], "away")
+
+                # /api/vision/ask end-to-end obeys cloud_upload_policy=off (no JPEG attached).
+                llm_resp = MagicMock()
+                llm_resp.status_code = 200
+                llm_resp.raise_for_status.return_value = None
+                llm_resp.json.return_value = {
+                    "choices": [{"message": {"content": "仅文字状态：客厅正常"}}]
+                }
+                agent_sess = MagicMock()
+                agent_sess.post.return_value = llm_resp
+                ctrl.agent.session = agent_sess
+                capture_spy = MagicMock(return_value=b"\xff\xd8should-not-send")
+                ctrl.vision.capture_jpeg_bytes = capture_spy
+                ctrl.vision._latest_frame = Image.new("RGB", (80, 60), (120, 120, 120))
+
+                st_ask, _, ask_raw = _http_call(
+                    f"{base}/api/vision/ask",
+                    method="POST",
+                    body={"question": "沙发上有猫吗"},
+                )
+                self.assertEqual(st_ask, 200)
+                ask_json = json.loads(ask_raw.decode("utf-8"))
+                self.assertTrue(ask_json["ok"])
+                self.assertFalse(ask_json["cloud_upload_allowed"])
+                self.assertEqual(ask_json["cloud_policy_reason"], "policy_off")
+                self.assertEqual(ask_json["reply"], "仅文字状态：客厅正常")
+                capture_spy.assert_not_called()
+                self.assertEqual(ctrl.vlm.calls_today(), 0)
+                payload = agent_sess.post.call_args[1]["json"]
+                self.assertEqual(payload["messages"][1]["content"], "沙发上有猫吗")
+                self.assertNotIn("image_url", str(payload))
+
+                # probe_vision follows ai.capabilities (custom token field, null temperature).
+                st_probe, _, probe_raw = _http_call(
+                    f"{base}/api/test/llm",
+                    method="POST",
+                    body={
+                        "probe_vision": True,
+                        "capabilities": {
+                            "max_tokens": 64,
+                            "max_tokens_field": "max_completion_tokens",
+                            "temperature": None,
+                        },
+                    },
+                )
+                self.assertEqual(st_probe, 200)
+                self.assertTrue(json.loads(probe_raw.decode("utf-8"))["vision_probe"])
+                probe_payload = fake_sess.post_calls[-1]["json"]
+                self.assertEqual(probe_payload["max_completion_tokens"], 64)
+                self.assertNotIn("max_tokens", probe_payload)
+                self.assertNotIn("temperature", probe_payload)
+                self.assertTrue(
+                    any(
+                        part.get("type") == "image_url"
+                        for part in probe_payload["messages"][0]["content"]
+                    )
+                )
             finally:
                 srv.stop()
                 ctrl.close()

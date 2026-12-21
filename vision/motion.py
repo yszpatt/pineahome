@@ -6,9 +6,12 @@ disk or /tmp. All keyframe storage is in-process memory and cleared on privacy.
 from __future__ import annotations
 
 from dataclasses import dataclass
+import logging
 import threading
 import time
 from typing import Any, Sequence
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -235,6 +238,31 @@ class MemoryKeyframeRing:
             self._frames = kept
             self._total_bytes = sum(len(item[1]) for item in kept)
 
+    def apply_config(
+        self,
+        max_frames: int | None = None,
+        max_total_bytes: int | None = None,
+        ttl_s: float | None = None,
+        now: float | None = None,
+    ) -> None:
+        """Update ring limits under lock and immediately trim over-limit old frames."""
+        ts = time.time() if now is None else float(now)
+        with self._lock:
+            if max_frames is not None:
+                self.max_frames = max(1, int(max_frames))
+            if max_total_bytes is not None:
+                self.max_total_bytes = max(0, int(max_total_bytes))
+            if ttl_s is not None:
+                self.ttl_s = max(0.0, float(ttl_s))
+            self._purge_locked(ts)
+            while self._frames and (
+                len(self._frames) > self.max_frames
+                or self._total_bytes > self.max_total_bytes
+                or self.max_total_bytes <= 0
+            ):
+                _, old_data, _ = self._frames.pop(0)
+                self._total_bytes -= len(old_data)
+
     def push(self, jpeg_bytes: bytes, tag: str = "", ts: float | None = None) -> bool:
         if not jpeg_bytes or not isinstance(jpeg_bytes, (bytes, bytearray)):
             return False
@@ -325,6 +353,8 @@ def apply_privacy_masks(img: Any, masks: list[list[float]] | None) -> Any:
             from PIL import ImageDraw
 
             w, h = img.size
+            if w <= 0 or h <= 0:
+                return img
             draw = ImageDraw.Draw(img)
             mode = str(getattr(img, "mode", "")).upper()
             if mode in ("L", "1", "I", "F"):
@@ -342,8 +372,8 @@ def apply_privacy_masks(img: Any, masks: list[list[float]] | None) -> Any:
                     continue
                 draw.rectangle((px1, py1, min(w, px2) - 1, min(h, py2) - 1), fill=fill)
             return img
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("PIL privacy mask path failed (%s); trying draw_rect fallback", exc)
 
     # maix.image.Image / draw_rect-compatible path
     draw_rect = getattr(img, "draw_rect", None)
@@ -353,7 +383,10 @@ def apply_privacy_masks(img: Any, masks: list[list[float]] | None) -> Any:
         try:
             w = int(w_attr() if callable(w_attr) else w_attr)
             h = int(h_attr() if callable(h_attr) else h_attr)
-        except Exception:
+        except Exception as exc:
+            logger.debug("Unable to read image dimensions for privacy masks: %s", exc)
+            return img
+        if w <= 0 or h <= 0:
             return img
         color: Any = 0
         maker = getattr(img, "make_color", None)
@@ -367,15 +400,17 @@ def apply_privacy_masks(img: Any, masks: list[list[float]] | None) -> Any:
             py1 = int(round(y1 * h))
             px2 = int(round(x2 * w))
             py2 = int(round(y2 * h))
-            bw = max(1, px2 - px1)
-            bh = max(1, py2 - py1)
+            bw = px2 - px1
+            bh = py2 - py1
+            if bw <= 0 or bh <= 0:
+                continue
             try:
                 draw_rect(px1, py1, bw, bh, color, thickness=-1)
             except TypeError:
                 try:
                     draw_rect(px1, py1, bw, bh, color, -1)
-                except Exception:
-                    pass
-            except Exception:
-                pass
+                except Exception as exc:
+                    logger.debug("draw_rect privacy mask fallback failed: %s", exc)
+            except Exception as exc:
+                logger.debug("draw_rect privacy mask failed: %s", exc)
     return img

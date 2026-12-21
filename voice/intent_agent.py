@@ -330,10 +330,14 @@ class VoiceIntentAgent:
             budget_ok = True
             if allowed and self.vlm_client is not None:
                 try:
-                    if self.vlm_client.calls_today() >= self.vlm_client.daily_budget:
-                        budget_ok = False
+                    consumer = getattr(self.vlm_client, "try_consume_budget", None)
+                    if callable(consumer):
+                        budget_ok = bool(consumer(priority=0))
+                    else:
+                        budget_ok = bool(self.vlm_client._consume_budget(priority=0))
                 except Exception:
-                    budget_ok = True
+                    # Fail-closed: any budget check error forbids attaching camera pixels.
+                    budget_ok = False
             if not allowed or not budget_ok:
                 image_policy_note = (
                     "\n当前出网策略或预算限制已禁止上传摄像头图像，请仅依据文字状态与近期事件回答，不要猜测画面。"
@@ -372,16 +376,33 @@ class VoiceIntentAgent:
         ]
 
         executed_actions: list[dict[str, Any]] = []
+        ai_cfg = self.cfg.get("ai", {}) if isinstance(self.cfg, dict) else {}
+        caps = ai_cfg.get("capabilities") if isinstance(ai_cfg, dict) else {}
+        if not isinstance(caps, dict):
+            caps = {}
+        cap_max_tokens = max(1, int(caps.get("max_tokens", 350) or 350))
+        cap_tokens_field = str(caps.get("max_tokens_field", "max_tokens") or "max_tokens").strip()
+        if cap_tokens_field not in ("max_tokens", "max_completion_tokens"):
+            cap_tokens_field = "max_tokens"
+        cap_temp_raw = caps.get("temperature", 0.2)
+        if cap_temp_raw is None or (isinstance(cap_temp_raw, str) and cap_temp_raw.strip() == ""):
+            cap_temperature: float | None = None
+        else:
+            try:
+                cap_temperature = float(cap_temp_raw)
+            except (TypeError, ValueError):
+                cap_temperature = 0.2
 
         try:
             for _ in range(3):
-                payload = {
+                payload: dict[str, Any] = {
                     "model": self.model,
                     "messages": messages,
                     "tools": TOOL_SCHEMAS,
-                    "temperature": 0.2,
-                    "max_tokens": 300,
                 }
+                payload[cap_tokens_field] = cap_max_tokens
+                if cap_temperature is not None:
+                    payload["temperature"] = cap_temperature
                 resp = post_chat_completions(
                     self.session,
                     api_base=self.api_base,

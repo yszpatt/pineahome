@@ -1,5 +1,6 @@
 """L2 cloud/LAN MiniCPM-V/o multimodal verification client with daily budget control."""
 import base64
+from copy import deepcopy
 from dataclasses import dataclass, field
 from datetime import date
 import ipaddress
@@ -16,14 +17,14 @@ from core.modelbest_auth import load_modelbest_signer, post_chat_completions
 
 logger = logging.getLogger(__name__)
 
-_RFC1918_NETWORKS = (
+_IPV4_LOCAL_NETWORKS = (
     ipaddress.ip_network("10.0.0.0/8"),
     ipaddress.ip_network("172.16.0.0/12"),
     ipaddress.ip_network("192.168.0.0/16"),
-)
-_LOCAL_NETWORKS = (
     ipaddress.ip_network("127.0.0.0/8"),
     ipaddress.ip_network("169.254.0.0/16"),
+)
+_IPV6_LOCAL_NETWORKS = (
     ipaddress.ip_network("::1/128"),
     ipaddress.ip_network("fc00::/7"),
     ipaddress.ip_network("fe80::/10"),
@@ -69,12 +70,22 @@ def is_lan_endpoint(api_base: str) -> bool:
     raw = str(api_base or "").strip()
     if not raw:
         return False
-    if "://" not in raw:
-        raw = "http://" + raw
-    try:
-        host = (urlparse(raw).hostname or "").strip().lower()
-    except ValueError:
-        return False
+    host = ""
+    if "://" in raw:
+        try:
+            host = (urlparse(raw).hostname or "").strip().lower()
+        except ValueError:
+            return False
+    else:
+        candidate = raw.strip("[]").strip().lower()
+        try:
+            ipaddress.ip_address(candidate)
+            host = candidate
+        except ValueError:
+            try:
+                host = (urlparse("http://" + raw).hostname or "").strip().lower()
+            except ValueError:
+                return False
     if not host:
         return False
     if host == "localhost" or host.endswith(".local"):
@@ -83,9 +94,17 @@ def is_lan_endpoint(api_base: str) -> bool:
         ip = ipaddress.ip_address(host)
     except ValueError:
         return False
-    if any(ip in net for net in (*_RFC1918_NETWORKS, *_LOCAL_NETWORKS)):
-        return True
-    return bool(ip.is_loopback or ip.is_link_local)
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    if isinstance(ip, ipaddress.IPv4Address):
+        if any(ip in net for net in _IPV4_LOCAL_NETWORKS):
+            return True
+        return bool(ip.is_loopback or ip.is_link_local)
+    if isinstance(ip, ipaddress.IPv6Address):
+        if any(ip in net for net in _IPV6_LOCAL_NETWORKS):
+            return True
+        return bool(ip.is_loopback or ip.is_link_local)
+    return False
 
 
 def is_cloud_upload_allowed(
@@ -174,6 +193,8 @@ class VLMClient:
         device_signer: Any = None,
     ) -> None:
         ai_cfg = cfg.get("ai", {})
+        self._cfg_lock = threading.Lock()
+        self._cfg: dict[str, Any] = deepcopy(cfg) if isinstance(cfg, dict) else {}
         self.api_base = str(ai_cfg.get("api_base", "")).strip().rstrip("/")
         self.api_key = str(ai_cfg.get("api_key", "")).strip()
         self.auth_mode = str(ai_cfg.get("auth_mode", "")).strip()
@@ -195,23 +216,25 @@ class VLMClient:
 
     def apply_config(self, cfg: dict[str, Any]) -> None:
         """Hot-reload VLM endpoint, model, credentials, capabilities, and daily budget."""
-        ai_cfg = cfg.get("ai", {})
-        self.api_base = str(ai_cfg.get("api_base", "")).strip().rstrip("/")
-        self.api_key = str(ai_cfg.get("api_key", "")).strip()
-        self.auth_mode = str(ai_cfg.get("auth_mode", "")).strip()
-        self.model = str(ai_cfg.get("model", "MiniCPM-V-4.7-35B-A3B")).strip()
-        self.timeout_s = max(2.0, float(ai_cfg.get("timeout_s", 12.0)))
-        self.daily_budget = max(0, int(ai_cfg.get("daily_vlm_budget", 100)))
-        self.budget_reserve_pct = max(0, min(90, int(ai_cfg.get("budget_reserve_pct", 20) or 0)))
-        self.capabilities = _load_capabilities(ai_cfg)
-        if self.api_key:
-            self.device_signer = None
-        elif self.auth_mode == "modelbest_devsig":
-            if self.device_signer is None:
-                self.device_signer = load_modelbest_signer()
-        else:
-            self.device_signer = None
-        self.last_degraded = False
+        with self._cfg_lock:
+            self._cfg = deepcopy(cfg) if isinstance(cfg, dict) else {}
+            ai_cfg = cfg.get("ai", {}) if isinstance(cfg, dict) else {}
+            self.api_base = str(ai_cfg.get("api_base", "")).strip().rstrip("/")
+            self.api_key = str(ai_cfg.get("api_key", "")).strip()
+            self.auth_mode = str(ai_cfg.get("auth_mode", "")).strip()
+            self.model = str(ai_cfg.get("model", "MiniCPM-V-4.7-35B-A3B")).strip()
+            self.timeout_s = max(2.0, float(ai_cfg.get("timeout_s", 12.0)))
+            self.daily_budget = max(0, int(ai_cfg.get("daily_vlm_budget", 100)))
+            self.budget_reserve_pct = max(0, min(90, int(ai_cfg.get("budget_reserve_pct", 20) or 0)))
+            self.capabilities = _load_capabilities(ai_cfg)
+            if self.api_key:
+                self.device_signer = None
+            elif self.auth_mode == "modelbest_devsig":
+                if self.device_signer is None:
+                    self.device_signer = load_modelbest_signer()
+            else:
+                self.device_signer = None
+            self.last_degraded = False
 
     @property
     def configured(self) -> bool:
@@ -228,6 +251,10 @@ class VLMClient:
     def budget_remaining(self) -> int:
         return max(0, self.daily_budget - self.calls_today())
 
+    def try_consume_budget(self, priority: int = 0) -> bool:
+        """Atomically consume one VLM call from today's budget if allowed."""
+        return self._consume_budget(priority)
+
     def _consume_budget(self, priority: int = 1) -> bool:
         with self._lock:
             today = date.today().isoformat()
@@ -238,7 +265,7 @@ class VLMClient:
                 return False
             # Reserve the tail percentage of daily budget for P0/P1 tasks.
             if int(priority) >= 2 and self.budget_reserve_pct > 0:
-                low_limit = int(self.daily_budget * (100 - self.budget_reserve_pct) / 100.0)
+                low_limit = (self.daily_budget * (100 - self.budget_reserve_pct)) // 100
                 if self._calls_today >= low_limit:
                     return False
             self._calls_today += 1
@@ -264,6 +291,22 @@ class VLMClient:
                 speech=fallback_speech,
                 degraded=True,
                 reason="unconfigured",
+            )
+
+        with self._cfg_lock:
+            cfg_snapshot = self._cfg
+            api_base = self.api_base
+        allowed, policy_reason = is_cloud_upload_allowed(
+            api_base, cfg_snapshot, arming_mode, task_type
+        )
+        if not allowed:
+            self.last_degraded = True
+            return VLMDecision(
+                confirmed=False,
+                summary=f"出网策略已禁止上传画面（{policy_reason}），保持本地规则处理",
+                speech=fallback_speech,
+                degraded=True,
+                reason=policy_reason,
             )
 
         clean_frames: list[tuple[str, bytes]] = []
@@ -330,7 +373,7 @@ class VLMClient:
 
             resp = post_chat_completions(
                 self.session,
-                api_base=self.api_base,
+                api_base=api_base,
                 payload=payload,
                 timeout_s=self.timeout_s,
                 api_key=self.api_key,
@@ -368,6 +411,10 @@ class VLMClient:
         prompt: str,
         context: dict[str, Any] | None = None,
         fallback_speech: str = "",
+        *,
+        arming_mode: str = "home",
+        task_type: str = "alert_verify",
+        priority: int = 1,
     ) -> VLMDecision:
         """Backward-compatible single-frame wrapper around `analyze_scene()`."""
         frames = [("frame", jpeg_bytes)] if jpeg_bytes else []
@@ -375,8 +422,8 @@ class VLMClient:
             frames,
             prompt,
             context,
-            task_type="alert_verify",
-            priority=1,
-            arming_mode="home",
+            task_type=task_type,
+            priority=priority,
+            arming_mode=arming_mode,
             fallback_speech=fallback_speech,
         )

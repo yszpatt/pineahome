@@ -4,7 +4,6 @@ from __future__ import annotations
 import io
 import logging
 from pathlib import Path
-import queue
 import threading
 import time
 from typing import Any
@@ -88,6 +87,9 @@ class VisionPipeline:
         ]
 
         self._cam_lock = threading.Lock()
+        self._privacy_lock = threading.Lock()
+        self._privacy_epoch = 0
+        self._last_privacy_mode = bool(self.store.snapshot().get("privacy_mode", False))
         self._cam = None
         self._detector = None
         self._detector_mode = "init"  # npu | motion | unavailable
@@ -100,16 +102,25 @@ class VisionPipeline:
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
 
-        self._vlm_queue: queue.PriorityQueue = queue.PriorityQueue(maxsize=VLM_QUEUE_MAXSIZE)
+        self._vlm_tasks: list[dict[str, Any]] = []
+        self._vlm_queue_capacity = VLM_QUEUE_MAXSIZE
+        self._vlm_queue_lock = threading.Lock()
+        self._vlm_queue_cond = threading.Condition(self._vlm_queue_lock)
+        self._vlm_worker_lock = threading.Lock()
         self._vlm_worker: threading.Thread | None = None
         self._worker_stop = threading.Event()
         self._vlm_seq = 0
         self._vlm_seq_lock = threading.Lock()
         self._dedup_lock = threading.Lock()
         self._inflight_keys: set[str] = set()
+        self._vlm_dropped_count = 0
+        self._vlm_evicted_count = 0
 
         self.bus.subscribe("device.privacy_changed", self._on_privacy_event)
         self.bus.subscribe("scene.triggered", self._on_scene_triggered)
+        add_privacy_listener = getattr(self.store, "add_privacy_listener", None)
+        if callable(add_privacy_listener):
+            add_privacy_listener(self._on_privacy_mode_changed)
 
     def apply_config(self, cfg: dict[str, Any]) -> None:
         """Hot-reload FPS targets, detection threshold, motion, ring, and privacy masks."""
@@ -133,20 +144,50 @@ class VisionPipeline:
         ring_cfg = v_cfg.get("frame_ring", {}) if isinstance(v_cfg, dict) else {}
         self.frame_max_width = max(16, int(ring_cfg.get("max_width", 512)))
         self.frame_jpeg_quality = max(1, min(95, int(ring_cfg.get("jpeg_quality", 70))))
-        self.frame_ring.max_frames = max(1, int(ring_cfg.get("max_frames", 3)))
-        self.frame_ring.max_total_bytes = max(0, int(ring_cfg.get("max_total_bytes", 153600)))
-        self.frame_ring.ttl_s = max(0.0, float(ring_cfg.get("ttl_s", 60.0)))
+        self.frame_ring.apply_config(
+            max_frames=int(ring_cfg.get("max_frames", 3)),
+            max_total_bytes=int(ring_cfg.get("max_total_bytes", 153600)),
+            ttl_s=float(ring_cfg.get("ttl_s", 60.0)),
+        )
 
         privacy_cfg = v_cfg.get("privacy", {}) if isinstance(v_cfg, dict) else {}
         self.privacy_masks = [
             list(m) for m in privacy_cfg.get("privacy_masks", []) if isinstance(m, (list, tuple)) and len(m) == 4
         ]
 
-    def _on_privacy_event(self, event: Any) -> None:
-        if event.payload.get("enabled"):
+    def _privacy_transition(self, privacy_mode: bool) -> int:
+        with self._privacy_lock:
+            mode = bool(privacy_mode)
+            if mode != self._last_privacy_mode:
+                self._privacy_epoch += 1
+                self._last_privacy_mode = mode
+            return self._privacy_epoch
+
+    def _bump_privacy_epoch(self, privacy_mode: bool | None = None) -> int:
+        with self._privacy_lock:
+            self._privacy_epoch += 1
+            if privacy_mode is not None:
+                self._last_privacy_mode = bool(privacy_mode)
+            return self._privacy_epoch
+
+    def _current_privacy_epoch(self) -> int:
+        with self._privacy_lock:
+            return self._privacy_epoch
+
+    def _privacy_state(self) -> tuple[bool, int]:
+        priv = bool(self.store.snapshot().get("privacy_mode", False))
+        epoch = self._privacy_transition(priv)
+        return priv, epoch
+
+    def _on_privacy_mode_changed(self, enabled: bool) -> None:
+        self._bump_privacy_epoch(bool(enabled))
+        if enabled:
             # Immediately release all in-memory camera frames before closing camera.
             self.frame_ring.clear()
             self.close_camera()
+
+    def _on_privacy_event(self, event: Any) -> None:
+        self._on_privacy_mode_changed(bool(event.payload.get("enabled")))
 
     def _on_scene_triggered(self, event: Any) -> None:
         scene_id = event.payload.get("scene_id")
@@ -357,7 +398,8 @@ class VisionPipeline:
         apply_masks: bool = True,
     ) -> bytes | None:
         """Return a resized, privacy-masked in-memory JPEG, or None in privacy mode."""
-        if self.store.snapshot()["privacy_mode"]:
+        priv, start_epoch = self._privacy_state()
+        if priv:
             return None
         with self._cam_lock:
             frame = self._latest_frame
@@ -370,7 +412,14 @@ class VisionPipeline:
             return None
         mw = self.frame_max_width if max_width is None else max(16, int(max_width))
         q = self.frame_jpeg_quality if quality is None else max(1, min(95, int(quality)))
-        return self._encode_frame_jpeg(frame, mw, q, apply_masks)
+        jpeg = self._encode_frame_jpeg(frame, mw, q, apply_masks)
+        if not jpeg:
+            return None
+        # Re-check privacy state and epoch after releasing the camera lock / encoding.
+        priv_after, end_epoch = self._privacy_state()
+        if priv_after or end_epoch != start_epoch:
+            return None
+        return jpeg
 
     def capture_jpeg_bytes(self) -> bytes | None:
         """Backward-compatible sanitized JPEG capture for L2 VLM / voice query."""
@@ -405,16 +454,19 @@ class VisionPipeline:
         return []
 
     # ---------------- Bounded Priority VLM Queue ----------------
-    def _ensure_worker(self) -> None:
-        if self._vlm_worker is not None and self._vlm_worker.is_alive():
-            return
-        self._worker_stop.clear()
-        self._vlm_worker = threading.Thread(
-            target=self._vlm_worker_loop,
-            name="pinea-vlm-worker",
-            daemon=True,
-        )
-        self._vlm_worker.start()
+    def _ensure_worker(self) -> bool:
+        with self._vlm_worker_lock:
+            if self._worker_stop.is_set():
+                return False
+            if self._vlm_worker is not None and self._vlm_worker.is_alive():
+                return True
+            self._vlm_worker = threading.Thread(
+                target=self._vlm_worker_loop,
+                name="pinea-vlm-worker",
+                daemon=True,
+            )
+            self._vlm_worker.start()
+            return True
 
     def submit_task(
         self,
@@ -429,7 +481,7 @@ class VisionPipeline:
         fallback_speech: str = "",
         extra: dict[str, Any] | None = None,
     ) -> str:
-        """Enqueue an async VLM task; returns queued|duplicate|privacy|queue_full."""
+        """Enqueue an async VLM task; returns queued|duplicate|privacy|queue_full|stopped."""
         task: dict[str, Any] = {
             "task_type": task_type,
             "priority": int(priority if priority is not None else TASK_PRIORITIES.get(task_type, 1)),
@@ -444,9 +496,52 @@ class VisionPipeline:
             task.update(extra)
         return self._submit_vlm_task(task)
 
+    def _enqueue_vlm_task(self, task: dict[str, Any]) -> tuple[str, dict[str, Any] | None]:
+        """Insert task under lock; on overflow evict lowest-priority oldest task if worthwhile."""
+        priority = int(task.get("priority", 1))
+        with self._vlm_queue_cond:
+            if len(self._vlm_tasks) < self._vlm_queue_capacity:
+                self._vlm_tasks.append(task)
+                self._vlm_queue_cond.notify()
+                return "queued", None
+            worst_idx = max(
+                range(len(self._vlm_tasks)),
+                key=lambda i: (
+                    int(self._vlm_tasks[i].get("priority", 1)),
+                    -int(self._vlm_tasks[i].get("seq", 0)),
+                ),
+            )
+            worst = self._vlm_tasks[worst_idx]
+            if priority <= int(worst.get("priority", 1)):
+                evicted = self._vlm_tasks.pop(worst_idx)
+                self._vlm_tasks.append(task)
+                self._vlm_evicted_count += 1
+                self._vlm_queue_cond.notify()
+                return "queued", evicted
+            self._vlm_dropped_count += 1
+            return "queue_full", None
+
+    def _pop_vlm_task(self, timeout: float = 0.2) -> dict[str, Any] | None:
+        with self._vlm_queue_cond:
+            if not self._vlm_tasks and not self._worker_stop.is_set():
+                self._vlm_queue_cond.wait(timeout=timeout)
+            if self._worker_stop.is_set() or not self._vlm_tasks:
+                return None
+            best_idx = min(
+                range(len(self._vlm_tasks)),
+                key=lambda i: (
+                    int(self._vlm_tasks[i].get("priority", 1)),
+                    int(self._vlm_tasks[i].get("seq", 0)),
+                ),
+            )
+            return self._vlm_tasks.pop(best_idx)
+
     def _submit_vlm_task(self, task: dict[str, Any]) -> str:
-        if self.store.snapshot()["privacy_mode"]:
+        priv, epoch = self._privacy_state()
+        if priv:
             return "privacy"
+        if task.get("privacy_epoch") is None:
+            task["privacy_epoch"] = epoch
         key = task.get("dedup_key")
         if key:
             with self._dedup_lock:
@@ -457,29 +552,50 @@ class VisionPipeline:
             self._vlm_seq += 1
             seq = self._vlm_seq
         priority = int(task.get("priority", TASK_PRIORITIES.get(str(task.get("task_type", "")), 1)))
-        self._ensure_worker()
-        try:
-            self._vlm_queue.put_nowait((priority, seq, task))
-        except queue.Full:
+        task["priority"] = priority
+        task["seq"] = seq
+        if not self._ensure_worker():
             if key:
                 with self._dedup_lock:
                     self._inflight_keys.discard(key)
-            logger.warning("VLM queue full; dropping task type=%s", task.get("task_type"))
+            return "stopped"
+        status, evicted = self._enqueue_vlm_task(task)
+        if status == "queue_full":
+            if key:
+                with self._dedup_lock:
+                    self._inflight_keys.discard(key)
+            logger.warning(
+                "VLM queue full; dropping lower-priority new task type=%s priority=%s",
+                task.get("task_type"),
+                priority,
+            )
             return "queue_full"
+        if evicted is not None:
+            evicted_key = evicted.get("dedup_key")
+            if evicted_key and evicted_key != key:
+                with self._dedup_lock:
+                    self._inflight_keys.discard(evicted_key)
+            logger.warning(
+                "VLM queue full; evicted lower-priority task type=%s priority=%s for new type=%s priority=%s",
+                evicted.get("task_type"),
+                evicted.get("priority"),
+                task.get("task_type"),
+                priority,
+            )
         return "queued"
 
     def _vlm_worker_loop(self) -> None:
         while not self._worker_stop.is_set():
-            try:
-                _priority, _seq, task = self._vlm_queue.get(timeout=0.2)
-            except queue.Empty:
-                continue
+            task = self._pop_vlm_task(timeout=0.2)
             if task is None:
-                self._vlm_queue.task_done()
-                break
+                continue
             key = task.get("dedup_key")
             try:
-                if self.store.snapshot()["privacy_mode"]:
+                priv, cur_epoch = self._privacy_state()
+                if priv:
+                    continue
+                task_epoch = task.get("privacy_epoch")
+                if task_epoch is not None and int(task_epoch) != cur_epoch:
                     continue
                 self._process_vlm_task(task)
             except Exception:
@@ -488,10 +604,11 @@ class VisionPipeline:
                 if key:
                     with self._dedup_lock:
                         self._inflight_keys.discard(key)
-                self._vlm_queue.task_done()
 
     def _process_vlm_task(self, task: dict[str, Any]) -> None:
-        if self.store.snapshot()["privacy_mode"]:
+        priv, cur_epoch = self._privacy_state()
+        task_epoch = task.get("privacy_epoch")
+        if priv or (task_epoch is not None and int(task_epoch) != cur_epoch):
             return
         task_type = str(task.get("task_type", "alert_verify"))
         priority = int(task.get("priority", TASK_PRIORITIES.get(task_type, 1)))
@@ -506,6 +623,11 @@ class VisionPipeline:
             jpeg = self.capture_sanitized_jpeg(apply_masks=True)
             if jpeg:
                 frames = [("live", jpeg)]
+
+        priv, cur_epoch = self._privacy_state()
+        if priv or (task_epoch is not None and int(task_epoch) != cur_epoch):
+            frames = []
+            return
 
         allowed, reason = is_cloud_upload_allowed(self.vlm.api_base, self.cfg, arming_mode, task_type)
         if not allowed:
@@ -528,6 +650,9 @@ class VisionPipeline:
             )
         # Drop temporary frame copies promptly after the async call completes.
         frames = []
+        priv_after, epoch_after = self._privacy_state()
+        if priv_after or (task_epoch is not None and int(task_epoch) != epoch_after):
+            return
 
         self.store.update_vision(vlm_calls_today=self.vlm.calls_today())
         if task_type in ("qa", "manual", "manual_review"):
@@ -695,6 +820,7 @@ class VisionPipeline:
                 "arming_mode": self._current_arming_mode(),
                 "title": "客厅画面复核",
                 "fallback_speech": "当前未配置云端 VLM，仅启用本地检测",
+                "privacy_epoch": self._current_privacy_epoch(),
             }
         )
 
@@ -733,20 +859,23 @@ class VisionPipeline:
     # ---------------- Worker Loop ----------------
     def start(self) -> None:
         if self._thread and self._thread.is_alive():
+            with self._vlm_worker_lock:
+                self._worker_stop.clear()
             self._ensure_worker()
             return
         self._stop.clear()
+        with self._vlm_worker_lock:
+            self._worker_stop.clear()
         self._thread = threading.Thread(target=self._loop, name="pinea-vision", daemon=True)
         self._thread.start()
         self._ensure_worker()
 
     def stop(self) -> None:
         self._stop.set()
-        self._worker_stop.set()
-        try:
-            self._vlm_queue.put_nowait((-1, 0, None))
-        except queue.Full:
-            pass
+        with self._vlm_queue_cond:
+            self._worker_stop.set()
+            self._vlm_tasks.clear()
+            self._vlm_queue_cond.notify_all()
         if self._thread and self._thread.is_alive():
             self._thread.join(timeout=2.5)
         if self._vlm_worker and self._vlm_worker.is_alive():
@@ -759,6 +888,7 @@ class VisionPipeline:
     def _loop(self) -> None:
         while not self._stop.is_set():
             snap = self.store.snapshot()
+            self._privacy_transition(bool(snap["privacy_mode"]))
             if snap["privacy_mode"]:
                 self.frame_ring.clear()
                 if self._cam is not None:
@@ -837,9 +967,13 @@ class VisionPipeline:
             # Maintain in-memory keyframe ring (throttled, never written to disk).
             push_interval = 0.2 if motion_triggered else 0.5
             if now - self._last_ring_push_ts >= push_interval:
-                jpeg = self.capture_sanitized_jpeg(apply_masks=True)
-                if jpeg:
-                    self.frame_ring.push(jpeg, tag=f"t{int(now * 1000)}", ts=now)
+                priv_before, epoch_before = self._privacy_state()
+                if not priv_before:
+                    jpeg = self.capture_sanitized_jpeg(apply_masks=True)
+                    if jpeg:
+                        priv_after, epoch_after = self._privacy_state()
+                        if not priv_after and epoch_after == epoch_before:
+                            self.frame_ring.push(jpeg, tag=f"t{int(now * 1000)}", ts=now)
                 self._last_ring_push_ts = now
 
             triggers = self.rules.evaluate(detections, now=time.monotonic())
@@ -878,4 +1012,7 @@ class VisionPipeline:
             "budget_reserve_pct": self.vlm.budget_reserve_pct,
             "rules": dict(vis.get("rules", {})),
             "privacy_masks": [list(m) for m in self.privacy_masks],
+            "privacy_epoch": self._current_privacy_epoch(),
+            "vlm_queue_dropped": self._vlm_dropped_count,
+            "vlm_queue_evicted": self._vlm_evicted_count,
         }

@@ -184,6 +184,47 @@ class _WebAdminHandler(BaseHTTPRequestHandler):
         )
         return False
 
+    @staticmethod
+    def _origin_matches_host(origin: str, host_header: str) -> bool:
+        origin_txt = str(origin or "").strip()
+        host_txt = str(host_header or "").strip()
+        if not origin_txt or not host_txt:
+            return False
+        try:
+            op = urlparse(origin_txt)
+            if op.scheme not in ("http", "https") or not op.hostname:
+                return False
+            hp = urlparse("//" + host_txt)
+            if not hp.hostname:
+                return False
+            if op.hostname.lower() != hp.hostname.lower():
+                return False
+            op_port = op.port or (443 if op.scheme == "https" else 80)
+            host_port = hp.port
+            if host_port is None:
+                return True
+            return op_port == host_port
+        except ValueError:
+            return False
+
+    def _check_csrf(self) -> tuple[int, str] | None:
+        raw_ctype = str(self.headers.get("Content-Type") or "")
+        base_ctype = raw_ctype.split(";", 1)[0].strip().lower()
+        if base_ctype != "application/json":
+            return (
+                HTTPStatus.UNSUPPORTED_MEDIA_TYPE,
+                "写请求必须使用 Content-Type: application/json",
+            )
+        origin = self.headers.get("Origin")
+        if origin:
+            host = self.headers.get("Host") or ""
+            if not self._origin_matches_host(origin, host):
+                return (
+                    HTTPStatus.FORBIDDEN,
+                    "跨站请求已拒绝：Origin 与当前 Host 不一致",
+                )
+        return None
+
     def _dispatch(self, method: str) -> None:
         admin: WebAdminServer = self.server.admin  # type: ignore[attr-defined]
         if not admin.req_sem.acquire(timeout=2.0):
@@ -224,6 +265,14 @@ class _WebAdminHandler(BaseHTTPRequestHandler):
             if path.startswith("/api/"):
                 if not self._require_auth():
                     return
+
+                if method in ("POST", "PUT", "PATCH", "DELETE"):
+                    csrf_err = self._check_csrf()
+                    if csrf_err is not None:
+                        self._send_json(
+                            csrf_err[0], {"ok": False, "error": csrf_err[1]}
+                        )
+                        return
 
                 if method == "GET" and path == "/api/status":
                     self._send_json(HTTPStatus.OK, admin.get_status())
@@ -363,6 +412,12 @@ class _WebAdminHandler(BaseHTTPRequestHandler):
 
     def do_PUT(self) -> None:
         self._dispatch("PUT")
+
+    def do_PATCH(self) -> None:
+        self._dispatch("PATCH")
+
+    def do_DELETE(self) -> None:
+        self._dispatch("DELETE")
 
 
 class WebAdminServer:
@@ -743,6 +798,9 @@ class WebAdminServer:
         api_key = self._resolve_draft_secret(body, "api_key", "ai", "api_key", "clear_api_key")
         auth_mode = str(ai_cfg.get("auth_mode", "")).strip()
         signer = self.controller.vlm.device_signer if (self.controller is not None and not api_key) else None
+        caps = body.get("capabilities")
+        if not isinstance(caps, dict):
+            caps = ai_cfg.get("capabilities") if isinstance(ai_cfg.get("capabilities"), dict) else None
         res = test_llm_connection(
             api_base=api_base,
             api_key=api_key,
@@ -752,6 +810,7 @@ class WebAdminServer:
             timeout_s=timeout_s,
             session=self.diag_session,
             probe_vision=bool(body.get("probe_vision")),
+            capabilities=caps,
         )
         return HTTPStatus.OK, res
 

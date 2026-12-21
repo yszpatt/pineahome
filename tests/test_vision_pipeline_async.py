@@ -222,6 +222,94 @@ class VisionPipelineAsyncTests(unittest.TestCase):
         self.assertLess(sum(left), 60)
         self.assertGreater(sum(right), 600)
 
+    def test_privacy_toggled_mid_encoding_aborts_capture_and_epoch_blocks_stale_task(self) -> None:
+        vlm = SlowFakeVLM(delay=0.01)
+        pipe, store, bus = self._make_pipeline(vlm)
+        pipe._latest_frame = Image.new("RGB", (64, 48), (120, 120, 120))
+        original_encode = pipe._encode_frame_jpeg
+
+        def racy_encode(frame, mw, q, apply_masks):
+            data = original_encode(frame, mw, q, apply_masks)
+            store.set_privacy_mode(True)
+            bus.publish("device.privacy_changed", {"enabled": True})
+            return data
+
+        pipe._encode_frame_jpeg = racy_encode
+        self.assertIsNone(pipe.capture_sanitized_jpeg(apply_masks=True))
+        self.assertEqual(pipe.frame_ring.stats()["count"], 0)
+        self.assertEqual(vlm.calls, [])
+
+        # Epoch bump alone (privacy toggled on then off during encoding) also aborts return.
+        pipe2, store2, bus2 = self._make_pipeline(vlm)
+        pipe2._latest_frame = Image.new("RGB", (64, 48), (120, 120, 120))
+        original_encode2 = pipe2._encode_frame_jpeg
+
+        def epoch_racy_encode(frame, mw, q, apply_masks):
+            data = original_encode2(frame, mw, q, apply_masks)
+            pipe2._bump_privacy_epoch(True)
+            pipe2._bump_privacy_epoch(False)
+            return data
+
+        pipe2._encode_frame_jpeg = epoch_racy_encode
+        self.assertIsNone(pipe2.capture_sanitized_jpeg(apply_masks=True))
+
+        # Stale task carrying an old privacy_epoch is discarded before VLM call.
+        stale_epoch = pipe2._current_privacy_epoch()
+        pipe2._bump_privacy_epoch(True)
+        pipe2._bump_privacy_epoch(False)
+        pipe2.frame_ring.push(b"\xff\xd8fake", tag="stale")
+        stale_task = {
+            "task_type": "qa",
+            "priority": 0,
+            "privacy_epoch": stale_epoch,
+            "prompt": "describe",
+            "context": {},
+            "arming_mode": "home",
+            "title": "stale",
+        }
+        pipe2._process_vlm_task(stale_task)
+        self.assertEqual(vlm.calls, [])
+        self.assertEqual(store2.snapshot()["vision_status"].get("last_vlm_summary", ""), "")
+
+    def test_queue_full_evicts_lowest_priority_oldest_and_drops_lowest_new(self) -> None:
+        vlm = SlowFakeVLM(delay=0.01)
+        pipe, _store, _bus = self._make_pipeline(vlm)
+        # Prevent worker thread from consuming tasks so we can inspect queue behavior.
+        pipe._ensure_worker = lambda: True  # type: ignore[method-assign]
+        self.assertEqual(pipe.submit_task("change_digest", "p2-a", dedup_key="k1"), "queued")
+        self.assertEqual(pipe.submit_task("periodic_digest", "p3-a", dedup_key="k2"), "queued")
+        self.assertEqual(pipe.submit_task("change_digest", "p2-b", dedup_key="k3"), "queued")
+        self.assertEqual(pipe.submit_task("periodic_digest", "p3-b", dedup_key="k4"), "queued")
+        self.assertEqual(len(pipe._vlm_tasks), 4)
+
+        # P0 preempts lowest-priority oldest queued task (P3 p3-a).
+        self.assertEqual(pipe.submit_task("qa", "p0", dedup_key="k5", priority=0), "queued")
+        self.assertEqual(len(pipe._vlm_tasks), 4)
+        self.assertEqual(pipe._vlm_evicted_count, 1)
+        prompts = [t["prompt"] for t in pipe._vlm_tasks]
+        self.assertNotIn("p3-a", prompts)
+        self.assertIn("p0", prompts)
+        self.assertNotIn("k2", pipe._inflight_keys)
+
+        # Same-priority P3 replaces oldest P3; then P1 evicts remaining P3.
+        self.assertEqual(pipe.submit_task("periodic_digest", "p3-c", dedup_key="k6", priority=3), "queued")
+        self.assertNotIn("p3-b", [t["prompt"] for t in pipe._vlm_tasks])
+        self.assertEqual(pipe.submit_task("alert_verify", "p1", dedup_key="k7", priority=1), "queued")
+        self.assertEqual(len(pipe._vlm_tasks), 4)
+        self.assertEqual(pipe._vlm_evicted_count, 3)
+
+        # Queue now holds priorities [2, 2, 0, 1]; a new P3 is lower than all -> dropped.
+        before_prompts = sorted(t["prompt"] for t in pipe._vlm_tasks)
+        self.assertEqual(pipe.submit_task("periodic_digest", "p3-drop", dedup_key="k8", priority=3), "queue_full")
+        self.assertEqual(pipe._vlm_dropped_count, 1)
+        self.assertEqual(sorted(t["prompt"] for t in pipe._vlm_tasks), before_prompts)
+        self.assertNotIn("k8", pipe._inflight_keys)
+
+        # Highest priority task (P0) is selected first by the worker pop path.
+        next_task = pipe._pop_vlm_task(timeout=0.0)
+        self.assertIsNotNone(next_task)
+        self.assertEqual(next_task["prompt"], "p0")
+
 
 if __name__ == "__main__":
     unittest.main()

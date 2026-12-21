@@ -202,6 +202,7 @@ def test_llm_connection(
     timeout_s: float = 12.0,
     session: requests.Session | None = None,
     probe_vision: bool = False,
+    capabilities: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Send a minimal `/chat/completions` probe, optionally with a tiny JPEG input."""
     base_url = str(api_base or "").strip().rstrip("/")
@@ -238,9 +239,25 @@ def test_llm_connection(
         payload: dict[str, Any] = {
             "model": model_id,
             "messages": [{"role": "user", "content": user_content}],
-            "temperature": 0.0,
-            "max_tokens": 16,
         }
+        caps = capabilities if isinstance(capabilities, dict) else {}
+        tokens_field = str(caps.get("max_tokens_field", "max_tokens") or "max_tokens").strip()
+        if tokens_field not in ("max_tokens", "max_completion_tokens"):
+            tokens_field = "max_tokens"
+        try:
+            max_tokens = max(1, int(caps.get("max_tokens", 16) or 16))
+        except (TypeError, ValueError):
+            max_tokens = 16
+        payload[tokens_field] = max_tokens
+        if "temperature" in caps:
+            temp_raw = caps.get("temperature")
+            if temp_raw is not None and not (isinstance(temp_raw, str) and temp_raw.strip() == ""):
+                try:
+                    payload["temperature"] = float(temp_raw)
+                except (TypeError, ValueError):
+                    pass
+        else:
+            payload["temperature"] = 0.0
     else:
         payload = {
             "model": model_id,

@@ -54,15 +54,23 @@ class VisionEventStore:
             conn = sqlite3.connect(self.db_path, check_same_thread=False, timeout=5.0)
             conn.row_factory = sqlite3.Row
             try:
-                conn.execute("PRAGMA journal_mode=WAL")
-                conn.execute("PRAGMA synchronous=NORMAL")
-            except sqlite3.DatabaseError:
-                pass
-            conn.execute(_SCHEMA_SQL)
-            conn.execute(_INDEX_SQL)
-            conn.commit()
-            self._conn = conn
-            return conn
+                try:
+                    conn.execute("PRAGMA journal_mode=WAL")
+                    conn.execute("PRAGMA synchronous=NORMAL")
+                except sqlite3.DatabaseError:
+                    pass
+                conn.execute(_SCHEMA_SQL)
+                conn.execute(_INDEX_SQL)
+                conn.commit()
+                self._conn = conn
+                return conn
+            except Exception:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+                self._conn = None
+                raise
 
     def apply_config(self, max_events: int | None = None, retention_days: int | None = None) -> None:
         with self._lock:

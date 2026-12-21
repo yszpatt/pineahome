@@ -70,6 +70,7 @@ class StateStore:
         self.alerts: deque[dict[str, Any]] = deque(maxlen=20)
         self.active_toast: dict[str, Any] | None = None
         self.pending_confirm: dict[str, Any] | None = None
+        self._privacy_listeners: list[Callable[[bool], None]] = []
 
         self.health: dict[str, Any] = {
             "cpu_pct": 0.0,
@@ -216,6 +217,11 @@ class StateStore:
         self.mark_dirty()
 
     # ---------------- Device & UI state ----------------
+    def add_privacy_listener(self, listener: Callable[[bool], None]) -> None:
+        with self._lock:
+            if listener not in self._privacy_listeners:
+                self._privacy_listeners.append(listener)
+
     def set_privacy_mode(self, enabled: bool) -> None:
         with self._lock:
             self.privacy_mode = bool(enabled)
@@ -224,7 +230,14 @@ class StateStore:
                 self.vision_status["mode"] = "privacy"
                 self.vision_status["detections"] = []
                 self.vision_status["fps"] = 0.0
+            listeners = list(self._privacy_listeners)
+            mode_val = self.privacy_mode
         self.mark_dirty()
+        for listener in listeners:
+            try:
+                listener(mode_val)
+            except Exception:
+                pass
 
     def set_fill_light_duty(self, duty: int) -> None:
         with self._lock:

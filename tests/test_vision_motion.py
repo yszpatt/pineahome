@@ -133,11 +133,33 @@ class MotionAndPrivacyTests(unittest.TestCase):
         self.assertEqual((x, y, w, h, thickness), (10, 10, 40, 20, -1))
         self.assertEqual(color, (0, 0, 0))
 
+        calls.clear()
+
+        class ZeroSizeMaixImage(FakeMaixImage):
+            def width(self):
+                return 0
+
+            def height(self):
+                return 0
+
+        apply_privacy_masks(ZeroSizeMaixImage(), [[0.1, 0.2, 0.5, 0.6]])
+        self.assertEqual(calls, [])
+
     def test_extract_gray_grid_from_pil_image(self) -> None:
         img = Image.new("RGB", (64, 48), (255, 255, 255))
         grid = extract_gray_grid(img, (8, 6))
         self.assertEqual(len(grid), 48)
         self.assertTrue(all(v > 0.9 for v in grid))
+
+    def test_ring_apply_config_trims_over_limit_frames(self) -> None:
+        ring = MemoryKeyframeRing(max_frames=3, max_total_bytes=153600, ttl_s=60.0)
+        for i in range(3):
+            ring.push(bytes([i + 1]) * 100, tag=f"f{i}", ts=100.0 + i)
+        self.assertEqual(ring.stats(now=102.0)["count"], 3)
+        ring.apply_config(max_frames=1, max_total_bytes=153600, now=102.0)
+        stats = ring.stats(now=102.0)
+        self.assertEqual(stats["count"], 1)
+        self.assertEqual([t for t, _ in ring.snapshot_frames(now=102.0)], ["f2"])
 
 
 if __name__ == "__main__":
