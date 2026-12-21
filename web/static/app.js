@@ -48,6 +48,8 @@
     token: sessionStorage.getItem("pinea_web_token") || "",
     pollTimer: null,
     diagResults: { ha: null, asr: null, llm: null, tts: null },
+    visionContext: null,
+    visionEvents: [],
     pickerCallback: null,
     pickerEntities: [],
     dirty: false
@@ -218,6 +220,9 @@
       startPolling();
     } else {
       stopPolling();
+      if (tabId === "vision") {
+        refreshVisionRuntime();
+      }
     }
   }
 
@@ -452,7 +457,16 @@
   // ---------------- Tab 2: AI / LLM ----------------
   function renderAiTab() {
     const root = $("tab-ai");
-    const ai = state.draft.ai || {};
+    const ai = state.draft.ai || (state.draft.ai = {});
+    const caps = ai.capabilities || (ai.capabilities = {
+      multi_image: true,
+      max_frames: 3,
+      json_mode: "prompt",
+      max_tokens: 350,
+      max_tokens_field: "max_tokens",
+      temperature: 0.2
+    });
+    const tempVal = (caps.temperature === null || caps.temperature === undefined) ? "" : caps.temperature;
     const authMode = state.meta.auth_mode || "";
     const account = state.meta.account || "";
     const authBanner = (authMode === "modelbest_devsig" && !state.secretStatus["ai.api_key"]?.configured)
@@ -508,6 +522,51 @@
               <label for="ai-budget">每日 VLM 调用预算 (次)</label>
               <input id="ai-budget" type="number" step="1" min="0" max="10000" value="${esc(ai.daily_vlm_budget ?? 100)}" />
             </div>
+            <div class="field">
+              <label for="ai-reserve">低优任务预算保留比例 (budget_reserve_pct, 0~90)</label>
+              <input id="ai-reserve" type="number" step="1" min="0" max="90" value="${esc(ai.budget_reserve_pct ?? 20)}" />
+            </div>
+            <div class="field">
+              <label for="ai-max-tokens-field">最大输出字段 (max_tokens_field)</label>
+              <select id="ai-max-tokens-field">
+                <option value="max_tokens" ${caps.max_tokens_field === "max_tokens" ? "selected" : ""}>max_tokens</option>
+                <option value="max_completion_tokens" ${caps.max_tokens_field === "max_completion_tokens" ? "selected" : ""}>max_completion_tokens</option>
+              </select>
+            </div>
+          </div>
+        </div>
+        <div class="sub-card">
+          <div class="card-head">
+            <div>
+              <h4>多模态能力与请求体参数 (ai.capabilities)</h4>
+              <p class="text-xs muted">控制多帧上传上限、JSON 输出模式、token 字段兼容与温度（留空则不发送 temperature）</p>
+            </div>
+            <button type="button" class="btn btn-secondary btn-sm" id="ai-test-vision-btn">测试视觉输入 (probe_vision)</button>
+          </div>
+          <div class="grid-3">
+            <label class="switch-line">
+              <span><strong>允许多帧输入 (multi_image)</strong></span>
+              <input id="ai-cap-multi" type="checkbox" ${caps.multi_image !== false ? "checked" : ""} />
+            </label>
+            <div class="field">
+              <label for="ai-cap-frames">最多帧数 (max_frames)</label>
+              <input id="ai-cap-frames" type="number" min="1" max="8" value="${esc(caps.max_frames ?? 3)}" />
+            </div>
+            <div class="field">
+              <label for="ai-cap-json">JSON 模式 (json_mode)</label>
+              <select id="ai-cap-json">
+                <option value="prompt" ${caps.json_mode === "prompt" ? "selected" : ""}>prompt — 仅提示词要求 JSON</option>
+                <option value="json_object" ${caps.json_mode === "json_object" ? "selected" : ""}>json_object — 携带 response_format</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="ai-cap-tokens">最大输出 token (max_tokens)</label>
+              <input id="ai-cap-tokens" type="number" min="1" max="4096" value="${esc(caps.max_tokens ?? 350)}" />
+            </div>
+            <div class="field">
+              <label for="ai-cap-temp">采样温度 temperature (留空为 null 不发送)</label>
+              <input id="ai-cap-temp" type="number" step="0.05" min="0" max="2" value="${esc(tempVal)}" placeholder="留空不发送" />
+            </div>
           </div>
         </div>
         <div>
@@ -522,6 +581,17 @@
     $("ai-model").addEventListener("input", (e) => { state.draft.ai.model = e.target.value.trim(); markDirty(); });
     $("ai-timeout").addEventListener("input", (e) => { state.draft.ai.timeout_s = Number(e.target.value || 12); markDirty(); });
     $("ai-budget").addEventListener("input", (e) => { state.draft.ai.daily_vlm_budget = Number(e.target.value || 0); markDirty(); });
+    $("ai-reserve").addEventListener("input", (e) => { state.draft.ai.budget_reserve_pct = Number(e.target.value || 0); markDirty(); });
+    $("ai-cap-multi").addEventListener("change", (e) => { caps.multi_image = e.target.checked; markDirty(); });
+    $("ai-cap-frames").addEventListener("input", (e) => { caps.max_frames = Number(e.target.value || 1); markDirty(); });
+    $("ai-cap-json").addEventListener("change", (e) => { caps.json_mode = e.target.value; markDirty(); });
+    $("ai-cap-tokens").addEventListener("input", (e) => { caps.max_tokens = Number(e.target.value || 350); markDirty(); });
+    $("ai-max-tokens-field").addEventListener("change", (e) => { caps.max_tokens_field = e.target.value; markDirty(); });
+    $("ai-cap-temp").addEventListener("input", (e) => {
+      const raw = e.target.value.trim();
+      caps.temperature = raw === "" ? null : Number(raw);
+      markDirty();
+    });
     root.querySelectorAll("[data-aibase]").forEach((b) => b.addEventListener("click", () => {
       state.draft.ai.api_base = b.dataset.aibase;
       $("ai-base").value = b.dataset.aibase;
@@ -533,6 +603,7 @@
       markDirty();
     }));
     $("ai-test-btn").addEventListener("click", () => runDiagnostic("llm"));
+    $("ai-test-vision-btn").addEventListener("click", () => runDiagnostic("llm", { probe_vision: true }));
   }
 
   // ---------------- Tab 3: Voice / ASR / Wake / TTS ----------------
@@ -1183,6 +1254,36 @@
     const rules = vis.rules || (vis.rules = {});
     const localModels = (state.meta && state.meta.local_models) || [];
     const cands = Array.isArray(vis.model_candidates) ? vis.model_candidates : [];
+    const privacy = vis.privacy || (vis.privacy = {
+      cloud_upload_policy: "by_mode",
+      mode_upload_policy: { home: "ask_only", away: "guard_and_ask", night: "guard_and_ask" },
+      require_web_auth_for_media: true,
+      privacy_masks: []
+    });
+    const modePolicy = privacy.mode_upload_policy || (privacy.mode_upload_policy = {
+      home: "ask_only", away: "guard_and_ask", night: "guard_and_ask"
+    });
+    const ctx = state.visionContext || {};
+    const events = state.visionEvents || [];
+    const currentArming = ctx.arming_mode || (vis.monitor && vis.monitor.arming_mode) || "home";
+    const policySelect = (id, val) => `
+      <select id="${id}">
+        ${["off", "ask_only", "guard_and_ask", "by_mode"].map((p) =>
+          `<option value="${p}" ${val === p ? "selected" : ""}>${p}</option>`
+        ).join("")}
+      </select>`;
+    const eventsHtml = events.length
+      ? events.map((ev) => `
+          <div class="alert-item">
+            <div>
+              <strong>${esc(ev.title || ev.event_type || "事件")}</strong>
+              <div class="text-xs muted">${esc(ev.summary || "")}</div>
+              <div class="text-xs mono muted">${esc(new Date((ev.ts || 0) * 1000).toLocaleString())} · ${esc(ev.rule_id || ev.event_type || "-")} · ${esc(ev.arming_mode || "-")}</div>
+            </div>
+            <span class="pill ${ev.severity === "alert" ? "pill-danger" : (ev.severity === "warning" ? "pill-amber" : "pill-muted")}">${esc(ev.severity || "info")}</span>
+          </div>
+        `).join("")
+      : '<p class="text-xs muted">暂无文字事件记录（零图片落盘，仅保留文字时间线）。</p>';
 
     const roiInputsHtml = Object.entries(rois).map(([name, box]) => `
       <div class="sub-card">
@@ -1229,6 +1330,59 @@
           <textarea id="vis-cands" class="mono">${esc(cands.join("\n"))}</textarea>
           ${localModels.length ? `<div class="chip-row"><span class="text-xs muted">板端已发现：</span>${localModels.map((m) => `<button type="button" class="btn btn-ghost btn-sm mono" data-add-mud="${esc(m)}">+ ${esc(m)}</button>`).join("")}</div>` : ""}
         </div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <div>
+            <h3>出网隐私策略与布防模式</h3>
+            <p class="text-xs muted">按布防模式控制云端口径；局域网地址始终本地处理，画面绝不落盘</p>
+          </div>
+          <div class="chip-row">
+            <span class="pill pill-teal">当前布防: ${esc(currentArming)}</span>
+            <button type="button" class="btn btn-secondary btn-sm" data-arm-mode="home">在家 home</button>
+            <button type="button" class="btn btn-secondary btn-sm" data-arm-mode="away">离家 away</button>
+            <button type="button" class="btn btn-secondary btn-sm" data-arm-mode="night">夜间 night</button>
+          </div>
+        </div>
+        <div class="grid-3">
+          <div class="field">
+            <label for="vis-cloud-policy">云端上传策略 (cloud_upload_policy)</label>
+            ${policySelect("vis-cloud-policy", privacy.cloud_upload_policy || "by_mode")}
+          </div>
+          <div class="field">
+            <label for="vis-policy-home">home 模式策略</label>
+            ${policySelect("vis-policy-home", modePolicy.home || "ask_only")}
+          </div>
+          <div class="field">
+            <label for="vis-policy-away">away 模式策略</label>
+            ${policySelect("vis-policy-away", modePolicy.away || "guard_and_ask")}
+          </div>
+          <div class="field">
+            <label for="vis-policy-night">night 模式策略</label>
+            ${policySelect("vis-policy-night", modePolicy.night || "guard_and_ask")}
+          </div>
+          <label class="switch-line">
+            <span><strong>网页查看画面必须验证口令 (require_web_auth_for_media)</strong></span>
+            <input id="vis-web-auth-media" type="checkbox" ${privacy.require_web_auth_for_media !== false ? "checked" : ""} />
+          </label>
+          <div class="metric-box">
+            <span class="metric-label">运动 / 预算</span>
+            <span class="metric-value" style="font-size:16px;">${Number(ctx.motion_score || 0).toFixed(3)} · 余 ${esc(ctx.budget_remaining ?? "--")}</span>
+            <span class="metric-sub">${esc(ctx.last_vlm_summary || "暂无 VLM 摘要")}</span>
+          </div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <div>
+            <h3>空间事件文字时间线</h3>
+            <p class="text-xs muted">SQLite 仅存文字与检测元数据，不含任何摄像头图像</p>
+          </div>
+          <button type="button" class="btn btn-secondary btn-sm" id="vis-events-refresh">刷新事件</button>
+        </div>
+        <div class="stack-sm">${eventsHtml}</div>
       </div>
 
       <div class="card">
@@ -1324,6 +1478,24 @@
       vis.model_candidates = e.target.value.split("\n").map((s) => s.trim()).filter(Boolean);
       markDirty();
     });
+    $("vis-cloud-policy").addEventListener("change", (e) => { privacy.cloud_upload_policy = e.target.value; markDirty(); });
+    $("vis-policy-home").addEventListener("change", (e) => { modePolicy.home = e.target.value; markDirty(); });
+    $("vis-policy-away").addEventListener("change", (e) => { modePolicy.away = e.target.value; markDirty(); });
+    $("vis-policy-night").addEventListener("change", (e) => { modePolicy.night = e.target.value; markDirty(); });
+    $("vis-web-auth-media").addEventListener("change", (e) => { privacy.require_web_auth_for_media = e.target.checked; markDirty(); });
+    root.querySelectorAll("[data-arm-mode]").forEach((btn) => btn.addEventListener("click", async () => {
+      try {
+        const res = await apiFetch("/api/vision/arm", {
+          method: "POST",
+          body: JSON.stringify({ arming_mode: btn.dataset.armMode })
+        });
+        showToast("布防模式已切换为 " + res.arming_mode, "ok");
+        await refreshVisionRuntime();
+      } catch (err) {
+        showToast("切换布防失败: " + err.message, "err");
+      }
+    }));
+    $("vis-events-refresh").addEventListener("click", () => refreshVisionRuntime());
     root.querySelectorAll("[data-add-mud]").forEach((b) => b.addEventListener("click", () => {
       if (!cands.includes(b.dataset.addMud)) {
         cands.unshift(b.dataset.addMud);
@@ -1558,6 +1730,22 @@
     }
   }
 
+  async function refreshVisionRuntime() {
+    try {
+      const [ctx, evs] = await Promise.all([
+        apiFetch("/api/vision/context").catch(() => null),
+        apiFetch("/api/vision/events?limit=20&offset=0").catch(() => null)
+      ]);
+      if (ctx) state.visionContext = ctx;
+      if (evs) state.visionEvents = evs.events || [];
+    } catch (err) {
+      // ignore transient runtime refresh errors
+    }
+    if (state.tab === "vision" && state.draft) {
+      renderVisionTab();
+    }
+  }
+
   async function runDeviceAction(payload) {
     try {
       const res = await apiFetch("/api/actions", { method: "POST", body: JSON.stringify(payload) });
@@ -1568,7 +1756,7 @@
     }
   }
 
-  async function runDiagnostic(kind) {
+  async function runDiagnostic(kind, extraBody) {
     state.diagResults[kind] = { loading: true };
     renderCurrentTab();
     try {
@@ -1600,6 +1788,9 @@
           api_key: state.secretInputs["ai.api_key"],
           clear_api_key: state.clearSecrets.has("ai.api_key")
         };
+        if (extraBody && typeof extraBody === "object") {
+          body = Object.assign(body, extraBody);
+        }
       }
       state.diagResults[kind] = await apiFetch("/api/test/" + kind, { method: "POST", body: JSON.stringify(body) });
     } catch (err) {

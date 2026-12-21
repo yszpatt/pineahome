@@ -76,6 +76,14 @@ def render_vision(
     draw_text(img, 36, 84, status_title, color=RGB_INK, font=FONT_MD)
     draw_right(img, 312, 89, status_sub, color=status_col, font=FONT_XS)
 
+    arming_mode = str(
+        vis.get("arming_mode")
+        or cfg.get("vision", {}).get("monitor", {}).get("arming_mode", "home")
+        or "home"
+    ).strip().lower()
+    arming_label = {"home": "在家", "away": "离家", "night": "夜间"}.get(arming_mode, "在家")
+    draw_text(img, 36, 102, f"{arming_label} · {arming_mode}", color=RGB_TEAL, font=FONT_XS)
+
     if not priv_on and cam_frame is not None:
         try:
             thumb = cam_frame.resize(200, 150)
@@ -109,7 +117,8 @@ def render_vision(
     # Right Card (346, 66, 278, 346) - Spatial Rules
     draw_sprite(img, assets, "card_guard_right", 346, 66, fallback_rect=(346, 66, 278, 346))
     rules_cfg = cfg.get("vision", {}).get("rules", {})
-    rule_states = snap.get("rule_states", {})
+    raw_rule_states = vis.get("rules", {})
+    rule_states = raw_rule_states if isinstance(raw_rule_states, dict) else {}
 
     if isinstance(rules_cfg, dict):
         rules_list = [

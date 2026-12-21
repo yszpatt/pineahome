@@ -18,7 +18,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from config import APP_DIR, SECRET_MASK_SENTINEL, load_config, save_local_config
 from main import PineaHomeController
+from voice.intent_agent import IntentResult
 from web.server import WebAdminServer
+
+from PIL import Image
 
 
 class _FakeResp:
@@ -37,6 +40,7 @@ class _FakeResp:
 class _FakeDiagSession:
     def __init__(self) -> None:
         self.calls: list[tuple[str, str]] = []
+        self.post_calls: list[dict] = []
 
     def get(self, url: str, headers=None, timeout=None) -> _FakeResp:
         self.calls.append(("GET", url))
@@ -46,6 +50,7 @@ class _FakeDiagSession:
 
     def post(self, url: str, headers=None, files=None, data=None, json=None, timeout=None, allow_redirects=None) -> _FakeResp:
         self.calls.append(("POST", url))
+        self.post_calls.append({"url": url, "json": json, "data": data})
         if "/audio/transcriptions" in url:
             return _FakeResp({"text": ""})
         if "/chat/completions" in url:
@@ -395,6 +400,166 @@ class WebAdminTests(unittest.TestCase):
                 self.assertEqual(st_tts, 403)
             finally:
                 srv.stop()
+
+    def test_vision_apis_events_arm_ask_snapshot_gate_and_probe(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self._make_temp_cfg_dir(
+                tmp,
+                {
+                    "ai": {
+                        "api_base": "https://api.example.com/v1",
+                        "api_key": "ai-vision-key-777",
+                    },
+                    "home_assistant": {"token": "ha-vision-tok-555"},
+                },
+            )
+            cfg = load_config(root, picoclaw_dir=None, modelbest_dir=None)
+            ctrl = PineaHomeController(cfg, base_dir=root)
+            fake_sess = _FakeDiagSession()
+            srv = WebAdminServer(
+                ctrl,
+                base_dir=root,
+                host="127.0.0.1",
+                port=0,
+                picoclaw_dir=None,
+                modelbest_dir=None,
+                diag_session=fake_sess,
+            )
+            port = srv.start()
+            base = f"http://127.0.0.1:{port}"
+            try:
+                # No web.auth_token configured -> media snapshot must be blocked (403).
+                st_snap, _, snap_raw = _http_call(f"{base}/api/vision/snapshot")
+                self.assertEqual(st_snap, 403)
+                self.assertIn("auth_token", snap_raw.decode("utf-8"))
+
+                # Vision context endpoint
+                st_ctx, _, ctx_raw = _http_call(f"{base}/api/vision/context")
+                self.assertEqual(st_ctx, 200)
+                ctx = json.loads(ctx_raw.decode("utf-8"))
+                self.assertTrue(ctx["ok"])
+                self.assertEqual(ctx["arming_mode"], "home")
+                self.assertIn("motion_score", ctx)
+                self.assertIn("frame_ring", ctx)
+                self.assertIn("budget_remaining", ctx)
+                self.assertIn("rules", ctx)
+                self.assertTrue(ctx["privacy"]["require_web_auth_for_media"])
+
+                # Events pagination and filtering
+                now = 1_700_000_000.0
+                ctrl.event_store.record_event(
+                    "rule_trigger", "pet_on_sofa", "warning", "宠物上沙发", "猫在沙发", ts=now
+                )
+                ctrl.event_store.record_event(
+                    "rule_trigger", "welcome_home", "info", "迎宾联动", "有人回家", ts=now + 10
+                )
+                ctrl.event_store.record_event(
+                    "rule_trigger", "pet_on_sofa", "warning", "宠物再次上沙发", "狗在沙发", ts=now + 20
+                )
+                st_ev, _, ev_raw = _http_call(f"{base}/api/vision/events?limit=2&offset=0")
+                self.assertEqual(st_ev, 200)
+                ev_json = json.loads(ev_raw.decode("utf-8"))
+                self.assertEqual(ev_json["count"], 2)
+                self.assertEqual(ev_json["events"][0]["title"], "宠物再次上沙发")
+                st_ev2, _, ev2_raw = _http_call(f"{base}/api/vision/events?severity=info")
+                self.assertEqual(st_ev2, 200)
+                self.assertEqual(json.loads(ev2_raw.decode("utf-8"))["count"], 1)
+                st_ev3, _, ev3_raw = _http_call(f"{base}/api/vision/events?rule_id=pet_on_sofa&limit=10")
+                self.assertEqual(st_ev3, 200)
+                self.assertEqual(json.loads(ev3_raw.decode("utf-8"))["count"], 2)
+
+                # Arming mode hot switch
+                st_arm, _, arm_raw = _http_call(
+                    f"{base}/api/vision/arm",
+                    method="POST",
+                    body={"arming_mode": "away"},
+                )
+                self.assertEqual(st_arm, 200)
+                self.assertEqual(json.loads(arm_raw.decode("utf-8"))["arming_mode"], "away")
+                self.assertEqual(ctrl.cfg["vision"]["monitor"]["arming_mode"], "away")
+                self.assertEqual(ctrl.store.snapshot()["vision_status"]["arming_mode"], "away")
+                st_arm_bad, _, _ = _http_call(
+                    f"{base}/api/vision/arm",
+                    method="POST",
+                    body={"arming_mode": "vacation"},
+                )
+                self.assertEqual(st_arm_bad, 400)
+
+                # Vision ask reuses VoiceIntentAgent
+                ctrl.agent.handle_text = lambda q: IntentResult(
+                    handled=True, reply=f"环境问答:{q}", mode="llm"
+                )
+                st_ask, _, ask_raw = _http_call(
+                    f"{base}/api/vision/ask",
+                    method="POST",
+                    body={"question": "沙发上有猫吗"},
+                )
+                self.assertEqual(st_ask, 200)
+                ask_json = json.loads(ask_raw.decode("utf-8"))
+                self.assertTrue(ask_json["ok"])
+                self.assertEqual(ask_json["reply"], "环境问答:沙发上有猫吗")
+                self.assertIn("cloud_upload_allowed", ask_json)
+                st_ask_bad, _, _ = _http_call(
+                    f"{base}/api/vision/ask", method="POST", body={"question": ""}
+                )
+                self.assertEqual(st_ask_bad, 400)
+
+                # LLM probe_vision sends a tiny synthetic image payload
+                st_probe, _, probe_raw = _http_call(
+                    f"{base}/api/test/llm",
+                    method="POST",
+                    body={"probe_vision": True},
+                )
+                self.assertEqual(st_probe, 200)
+                probe_json = json.loads(probe_raw.decode("utf-8"))
+                self.assertTrue(probe_json["ok"])
+                self.assertTrue(probe_json["vision_probe"])
+                self.assertGreater(probe_json["probe_image_bytes"], 100)
+                self.assertNotIn("ai-vision-key-777", probe_raw.decode("utf-8"))
+                last_post = fake_sess.post_calls[-1]["json"]
+                content = last_post["messages"][0]["content"]
+                self.assertIsInstance(content, list)
+                self.assertTrue(any(p.get("type") == "image_url" for p in content))
+
+                # Config save with new Phase 1 fields keeps base config.yaml untouched
+                base_before = (root / "config.yaml").read_text(encoding="utf-8")
+                st_cfg, _, cfg_raw = _http_call(f"{base}/api/config")
+                self.assertEqual(st_cfg, 200)
+                edited = json.loads(cfg_raw.decode("utf-8"))["config"]
+                edited["ai"]["capabilities"]["max_frames"] = 2
+                edited["ai"]["budget_reserve_pct"] = 25
+                edited["vision"]["privacy"]["cloud_upload_policy"] = "by_mode"
+                edited["vision"]["privacy"]["mode_upload_policy"]["home"] = "ask_only"
+                edited["vision"]["storage"]["save_snapshots"] = True
+                edited["alerts"]["ha_notify_min_severity"] = "alert"
+                st_save, _, save_raw = _http_call(
+                    f"{base}/api/config", method="POST", body={"config": edited}
+                )
+                self.assertEqual(st_save, 200)
+                self.assertTrue(json.loads(save_raw.decode("utf-8"))["ok"])
+                self.assertEqual((root / "config.yaml").read_text(encoding="utf-8"), base_before)
+                self.assertTrue((root / "config.local.yaml").is_file())
+                self.assertIn("max_frames: 2", (root / "config.local.yaml").read_text(encoding="utf-8"))
+                self.assertEqual(ctrl.vlm.capabilities["max_frames"], 2)
+                self.assertEqual(ctrl.vlm.budget_reserve_pct, 25)
+                self.assertFalse(ctrl.cfg["vision"]["storage"]["save_snapshots"])
+                self.assertEqual(ctrl.cfg["alerts"]["ha_notify_min_severity"], "alert")
+
+                # With auth token configured: privacy blocks snapshot, otherwise sanitized JPEG returns.
+                srv.auth_token = "media-pass-9"
+                auth_headers = {"X-Pinea-Token": "media-pass-9"}
+                ctrl.store.set_privacy_mode(True)
+                st_priv, _, _ = _http_call(f"{base}/api/vision/snapshot", headers=auth_headers)
+                self.assertEqual(st_priv, 403)
+                ctrl.store.set_privacy_mode(False)
+                ctrl.vision._latest_frame = Image.new("RGB", (80, 60), (180, 180, 180))
+                st_ok_snap, hdrs, jpeg = _http_call(f"{base}/api/vision/snapshot", headers=auth_headers)
+                self.assertEqual(st_ok_snap, 200)
+                self.assertIn("image/jpeg", hdrs.get("content-type", ""))
+                self.assertEqual(jpeg[:2], b"\xff\xd8")
+            finally:
+                srv.stop()
+                ctrl.close()
 
 
 if __name__ == "__main__":

@@ -8,7 +8,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from config import APP_DIR, deep_merge, load_config
 from vision.rules import Detection, SpatialRuleEngine, audit_leave_home
-from vision.vlm_client import VLMClient
+from vision.vlm_client import VLMClient, is_cloud_upload_allowed
 
 
 class VisionRulesAndVLMTests(unittest.TestCase):
@@ -143,6 +143,123 @@ class VisionRulesAndVLMTests(unittest.TestCase):
         self.assertEqual(kwargs["data"], b'{"signed":true}')
         self.assertFalse(kwargs["allow_redirects"])
         self.assertEqual(kwargs["headers"]["Signature"], "maix=:abc:")
+
+    def _mock_vlm(self, ai_overrides: dict) -> tuple[VLMClient, MagicMock]:
+        cfg = deep_merge(
+            self.cfg,
+            {
+                "ai": deep_merge(
+                    {
+                        "api_base": "http://192.168.9.10:8000/v1",
+                        "api_key": "k",
+                        "daily_vlm_budget": 10,
+                        "budget_reserve_pct": 20,
+                    },
+                    ai_overrides,
+                )
+            },
+        )
+        sess = MagicMock()
+        resp = MagicMock()
+        resp.json.return_value = {
+            "choices": [
+                {"message": {"content": '{"confirmed": true, "summary": "ok", "speech": "speech"}'}}
+            ]
+        }
+        resp.raise_for_status.return_value = None
+        sess.post.return_value = resp
+        return VLMClient(cfg, session=sess), sess
+
+    def test_analyze_scene_multiframe_and_multi_image_downgrade(self) -> None:
+        vlm, sess = self._mock_vlm({"capabilities": {"multi_image": True, "max_frames": 3}})
+        dec = vlm.analyze_scene(
+            [("f1", b"one"), ("f2", b"two"), ("f3", b"three"), ("f4", b"four")],
+            "check",
+            task_type="alert_verify",
+        )
+        self.assertFalse(dec.degraded)
+        payload = sess.post.call_args[1]["json"]
+        content = payload["messages"][1]["content"]
+        image_parts = [part for part in content if part.get("type") == "image_url"]
+        self.assertEqual(len(image_parts), 3)
+        # Most recent 3 frames are kept in chronological order.
+        self.assertEqual(image_parts[0]["image_url"]["url"].split(",")[1], "dHdv")  # "two"
+        self.assertEqual(image_parts[2]["image_url"]["url"].split(",")[1], "Zm91cg==")  # "four"
+
+        vlm2, sess2 = self._mock_vlm({"capabilities": {"multi_image": False, "max_frames": 3}})
+        vlm2.analyze_scene([("f1", b"one"), ("f2", b"two")], "check")
+        content2 = sess2.post.call_args[1]["json"]["messages"][1]["content"]
+        image_parts2 = [part for part in content2 if part.get("type") == "image_url"]
+        self.assertEqual(len(image_parts2), 1)
+        self.assertEqual(image_parts2[0]["image_url"]["url"].split(",")[1], "dHdv")
+
+    def test_analyze_scene_reserves_last_20pct_budget_for_high_priority(self) -> None:
+        vlm, _sess = self._mock_vlm({"daily_vlm_budget": 5, "budget_reserve_pct": 20})
+        # low_limit = int(5 * 80%) = 4
+        for _ in range(4):
+            dec = vlm.analyze_scene([("f", b"img")], "digest", task_type="change_digest", priority=2)
+            self.assertFalse(dec.degraded)
+        blocked = vlm.analyze_scene([("f", b"img")], "digest", task_type="change_digest", priority=2)
+        self.assertTrue(blocked.degraded)
+        self.assertEqual(blocked.reason, "budget_exhausted")
+        # P1 alert verification still allowed inside the reserved tail.
+        high = vlm.analyze_scene([("f", b"img")], "alert", task_type="alert_verify", priority=1)
+        self.assertFalse(high.degraded)
+        self.assertEqual(vlm.calls_today(), 5)
+        exhausted = vlm.analyze_scene([("f", b"img")], "qa", task_type="qa", priority=0)
+        self.assertTrue(exhausted.degraded)
+        self.assertEqual(exhausted.reason, "budget_exhausted")
+
+    def test_analyze_scene_custom_token_field_json_mode_and_null_temperature(self) -> None:
+        vlm, sess = self._mock_vlm(
+            {
+                "capabilities": {
+                    "multi_image": True,
+                    "max_frames": 2,
+                    "json_mode": "json_object",
+                    "max_tokens": 123,
+                    "max_tokens_field": "max_completion_tokens",
+                    "temperature": None,
+                }
+            }
+        )
+        dec = vlm.analyze_scene([("f", b"img")], "check")
+        self.assertFalse(dec.degraded)
+        payload = sess.post.call_args[1]["json"]
+        self.assertEqual(payload["max_completion_tokens"], 123)
+        self.assertNotIn("max_tokens", payload)
+        self.assertNotIn("temperature", payload)
+        self.assertEqual(payload["response_format"], {"type": "json_object"})
+
+    def test_cloud_upload_policy_by_mode_and_lan_detection(self) -> None:
+        # LAN / localhost endpoints are always local and allowed.
+        allowed, reason = is_cloud_upload_allowed(
+            "http://192.168.9.57:8000/v1", self.cfg, "home", "alert_verify"
+        )
+        self.assertTrue(allowed)
+        self.assertEqual(reason, "lan_local")
+        allowed_local, _ = is_cloud_upload_allowed(
+            "http://localhost:11434/v1", self.cfg, "away", "change_digest"
+        )
+        self.assertTrue(allowed_local)
+
+        cloud = "https://api.example.com/v1"
+        # Default home mode = ask_only: blocks background, allows active qa.
+        ok_bg, reason_bg = is_cloud_upload_allowed(cloud, self.cfg, "home", "alert_verify")
+        self.assertFalse(ok_bg)
+        self.assertIn("ask_only", reason_bg)
+        ok_qa, _ = is_cloud_upload_allowed(cloud, self.cfg, "home", "qa")
+        self.assertTrue(ok_qa)
+        # away = guard_and_ask: allows alert verification, blocks proactive digest.
+        ok_guard, _ = is_cloud_upload_allowed(cloud, self.cfg, "away", "alert_verify")
+        self.assertTrue(ok_guard)
+        ok_digest, _ = is_cloud_upload_allowed(cloud, self.cfg, "away", "change_digest")
+        self.assertFalse(ok_digest)
+
+        off_cfg = deep_merge(self.cfg, {"vision": {"privacy": {"cloud_upload_policy": "off"}}})
+        ok_off, reason_off = is_cloud_upload_allowed(cloud, off_cfg, "home", "qa")
+        self.assertFalse(ok_off)
+        self.assertEqual(reason_off, "policy_off")
 
 
 if __name__ == "__main__":

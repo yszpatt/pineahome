@@ -1,6 +1,8 @@
 """Read-only connectivity diagnostics and local NPU model discovery for PineaHome Web Admin."""
 from __future__ import annotations
 
+import base64
+import io
 import logging
 import os
 from pathlib import Path
@@ -181,6 +183,16 @@ def test_asr_connection(
                 pass
 
 
+def _make_probe_jpeg() -> bytes:
+    """Generate a tiny synthetic 32x32 JPEG in memory to probe multimodal input."""
+    from PIL import Image
+
+    img = Image.new("RGB", (32, 32), (128, 128, 128))
+    buf = io.BytesIO()
+    img.save(buf, format="JPEG", quality=60)
+    return buf.getvalue()
+
+
 def test_llm_connection(
     api_base: str,
     api_key: str = "",
@@ -189,8 +201,9 @@ def test_llm_connection(
     device_signer: Any = None,
     timeout_s: float = 12.0,
     session: requests.Session | None = None,
+    probe_vision: bool = False,
 ) -> dict[str, Any]:
-    """Send a minimal text-only `/chat/completions` probe using Bearer or devsig."""
+    """Send a minimal `/chat/completions` probe, optionally with a tiny JPEG input."""
     base_url = str(api_base or "").strip().rstrip("/")
     key = str(api_key or "").strip()
     model_id = str(model or "MiniCPM-V-4.7-35B-A3B").strip()
@@ -207,12 +220,34 @@ def test_llm_connection(
 
     own_session = session is None
     sess = session or requests.Session()
-    payload = {
-        "model": model_id,
-        "messages": [{"role": "user", "content": "请只回复OK"}],
-        "temperature": 0.0,
-        "max_tokens": 16,
-    }
+    probe_jpeg_len = 0
+    if probe_vision:
+        try:
+            probe_jpeg = _make_probe_jpeg()
+            probe_jpeg_len = len(probe_jpeg)
+            b64_img = base64.b64encode(probe_jpeg).decode("ascii")
+            user_content: Any = [
+                {"type": "text", "text": "请只回复OK"},
+                {
+                    "type": "image_url",
+                    "image_url": {"url": f"data:image/jpeg;base64,{b64_img}"},
+                },
+            ]
+        except Exception as exc:
+            return {"ok": False, "error": f"无法生成视觉探测图像: {exc}"}
+        payload: dict[str, Any] = {
+            "model": model_id,
+            "messages": [{"role": "user", "content": user_content}],
+            "temperature": 0.0,
+            "max_tokens": 16,
+        }
+    else:
+        payload = {
+            "model": model_id,
+            "messages": [{"role": "user", "content": "请只回复OK"}],
+            "temperature": 0.0,
+            "max_tokens": 16,
+        }
     t0 = time.monotonic()
     try:
         resp = post_chat_completions(
@@ -232,7 +267,7 @@ def test_llm_connection(
             if isinstance(msg, dict):
                 reply = str(msg.get("content") or "").strip()
         mode_label = "API Key" if key else "ModelBest 设备签名"
-        return {
+        result: dict[str, Any] = {
             "ok": True,
             "latency_ms": latency_ms,
             "auth_mode": "bearer" if key else "modelbest_devsig",
@@ -240,6 +275,11 @@ def test_llm_connection(
             "reply": reply,
             "message": f"模型响应正常 ({latency_ms} ms · {mode_label})",
         }
+        if probe_vision:
+            result["vision_probe"] = True
+            result["probe_image_bytes"] = probe_jpeg_len
+            result["message"] = f"视觉输入探测正常 ({latency_ms} ms · {mode_label})"
+        return result
     except Exception as exc:
         latency_ms = round((time.monotonic() - t0) * 1000.0, 1)
         return {"ok": False, "latency_ms": latency_ms, "error": f"模型调用失败: {exc}"}
