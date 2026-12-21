@@ -554,6 +554,13 @@ def probe_o5_realtime(
                         if getattr(ev, "done", False):
                             break
                     elif name == "DoneEvent":
+                        raw_ev = getattr(ev, "raw", {}) or {}
+                        done_text = (
+                            str(raw_ev.get("text") or "") if isinstance(raw_ev, dict) else ""
+                        )
+                        if done_text.strip():
+                            # Per-unit chunk completion; final done carries empty text.
+                            continue
                         break
                     elif name == "ClosedEvent":
                         break

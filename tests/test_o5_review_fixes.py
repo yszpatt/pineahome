@@ -687,7 +687,7 @@ class ShortSessionTruncationRegressionTests(unittest.TestCase):
         return ws, conn
 
     def test_oneshot_waits_across_text_pause_and_honors_done(self) -> None:
-        for finish_mode in ("done_flag", "done_event"):
+        for finish_mode in ("done_flag", "done_event", "chunk_done_then_delta"):
             with self.subTest(finish_mode=finish_mode):
                 ws, conn = self._make_session_ws()
                 started = {"v": False}
@@ -711,7 +711,7 @@ class ShortSessionTruncationRegressionTests(unittest.TestCase):
                                     "done": True,
                                 },
                             )
-                        else:
+                        elif finish_mode == "done_event":
                             loop.call_later(
                                 0.6,
                                 w.push,
@@ -722,6 +722,26 @@ class ShortSessionTruncationRegressionTests(unittest.TestCase):
                                 },
                             )
                             loop.call_later(0.65, w.push, {"type": "response.done"})
+                        else:
+                            # Real llama.cpp-omni: DoneEvent carries the per-unit text
+                            # chunk and must not end a multi-unit reply early.
+                            w.push(
+                                {
+                                    "type": "response.done",
+                                    "text": "客厅里现在能看到",
+                                    "reason": "turn_end",
+                                }
+                            )
+                            loop.call_later(
+                                0.2,
+                                w.push,
+                                {
+                                    "type": "response.output.delta",
+                                    "kind": "text",
+                                    "text": "电脑屏幕和书桌。",
+                                },
+                            )
+                            loop.call_later(0.22, w.push, {"type": "response.done", "text": ""})
 
                 ws.responder = responder
                 client = O5OneShotVisionClient(
@@ -737,7 +757,8 @@ class ShortSessionTruncationRegressionTests(unittest.TestCase):
                 )
                 elapsed = time.monotonic() - t0
                 self.assertEqual(res["text"], "客厅里现在能看到电脑屏幕和书桌。")
-                self.assertGreaterEqual(elapsed, 0.55)
+                if finish_mode != "chunk_done_then_delta":
+                    self.assertGreaterEqual(elapsed, 0.55)
                 self.assertLess(elapsed, 2.5)
 
     def test_oneshot_ignores_early_listen_when_text_empty(self) -> None:

@@ -1458,6 +1458,12 @@ class O5OneShotVisionClient:
                         break
                     continue
                 if isinstance(ev, DoneEvent):
+                    raw_ev = getattr(ev, "raw", {}) or {}
+                    done_text = str(raw_ev.get("text") or "") if isinstance(raw_ev, dict) else ""
+                    if done_text.strip():
+                        # llama.cpp-omni emits one response.done per 1s input unit; a
+                        # text-bearing done only ends that unit's chunk, not the turn.
+                        continue
                     break
                 if isinstance(ev, ClosedEvent):
                     break
