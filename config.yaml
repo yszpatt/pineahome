@@ -38,9 +38,11 @@ voice:
   silence_threshold_db: -42.0
 
 ai:
-  api_base: ""
-  api_key: ""
-  model: "MiniCPM-V-4.7-35B-A3B"
+  protocol: "o5_realtime"        # "o5_realtime" (MiniCPM-o 实时全模态对话) | "chat_completions" (HTTP 兼容)
+  api_base: "https://api.modelbest.cn/v1"
+  realtime_url: "wss://api.modelbest.cn/v1/realtime"
+  api_key: ""                    # 留空自动使用板载 modelbest_devsig；填个人 Key 切换 Bearer
+  model: "minicpm-o5-realtime"
   timeout_s: 12.0
   daily_vlm_budget: 100
   budget_reserve_pct: 20
@@ -51,6 +53,25 @@ ai:
     max_tokens: 350
     max_tokens_field: "max_tokens" # "max_tokens" | "max_completion_tokens"
     temperature: 0.2             # 设为 null 时请求体不携带 temperature 字段
+  realtime:
+    enabled: true
+    mode: "omni"                 # 仅支持 omni 实时多模态
+    omni_mode: "video"           # "video" (听+看+说) | "audio" (仅听+说)
+    input_mode: "fc_duplex"      # "fc_duplex" (支持 HA 工具调用) | "full_duplex"
+    protocol_version: "5"        # "5" | "4" | "3" | "auto"
+    voice: "builtin:ref_minicpm_signature_fix.wav"
+    echo_mode: "auto"            # "auto" | "hwref" | "axfixed" | "subband" | "gate" | "half_duplex" | "off"
+    input_volume: 1.0            # 0.0 ~ 1.0 麦克风软件增益
+    output_volume: 0.65          # 0.0 ~ 1.0 扬声器增益（保守默认防啸叫）
+    mic_gate_while_playing: false # true=播放期半双工硬门控，false=全双工可打断
+    allow_barge_in: true
+    gate_tail_ms: 200
+    idle_timeout_s: 25           # 无人说话自动断开，省额度防发热
+    max_session_s: 180           # 单次实时会话硬上限
+    enable_video: true
+    video_jpeg_quality: 60       # 30 ~ 85，512x384 贴合模型像素预算
+    fallback_to_legacy_voice: true
+    system_prompt: ""
 
 vision:
   model_candidates:

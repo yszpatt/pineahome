@@ -27,9 +27,20 @@ VALID_CLOUD_UPLOAD_POLICIES = frozenset({"off", "ask_only", "guard_and_ask", "by
 VALID_JSON_MODES = frozenset({"prompt", "json_object"})
 VALID_MAX_TOKENS_FIELDS = frozenset({"max_tokens", "max_completion_tokens"})
 VALID_HA_NOTIFY_SEVERITIES = frozenset({"off", "info", "warning", "alert"})
+VALID_AI_PROTOCOLS = frozenset({"o5_realtime", "chat_completions"})
+VALID_O5_PROTOCOL_VERSIONS = frozenset({"3", "4", "5", "auto"})
+VALID_O5_MODES = frozenset({"omni"})
+VALID_O5_OMNI_MODES = frozenset({"video", "audio"})
+VALID_O5_INPUT_MODES = frozenset({"fc_duplex", "full_duplex"})
+VALID_ECHO_MODES = frozenset(
+    {"auto", "hwref", "axfixed", "subband", "gate", "half_duplex", "off"}
+)
 
 PHASE1_DEFAULTS: dict[str, Any] = {
     "ai": {
+        "protocol": "o5_realtime",
+        "realtime_url": "wss://api.modelbest.cn/v1/realtime",
+        "model": "minicpm-o5-realtime",
         "budget_reserve_pct": 20,
         "capabilities": {
             "multi_image": True,
@@ -38,6 +49,26 @@ PHASE1_DEFAULTS: dict[str, Any] = {
             "max_tokens": 350,
             "max_tokens_field": "max_tokens",
             "temperature": 0.2,
+        },
+        "realtime": {
+            "enabled": True,
+            "mode": "omni",
+            "omni_mode": "video",
+            "input_mode": "fc_duplex",
+            "protocol_version": "5",
+            "voice": "builtin:ref_minicpm_signature_fix.wav",
+            "echo_mode": "auto",
+            "input_volume": 1.0,
+            "output_volume": 0.65,
+            "mic_gate_while_playing": False,
+            "allow_barge_in": True,
+            "gate_tail_ms": 200,
+            "idle_timeout_s": 25,
+            "max_session_s": 180,
+            "enable_video": True,
+            "video_jpeg_quality": 60,
+            "fallback_to_legacy_voice": True,
+            "system_prompt": "",
         },
     },
     "vision": {
@@ -145,6 +176,63 @@ def _normalize_phase1_fields(cfg: dict[str, Any]) -> dict[str, Any]:
             caps["temperature"] = None
         else:
             caps["temperature"] = _coerce_float(temp, 0.2)
+        ai_cfg["protocol"] = str(
+            ai_cfg.get("protocol", "o5_realtime") or "o5_realtime"
+        ).strip().lower()
+        ai_cfg["realtime_url"] = str(
+            ai_cfg.get("realtime_url", "wss://api.modelbest.cn/v1/realtime")
+            or "wss://api.modelbest.cn/v1/realtime"
+        ).strip()
+        rt_defaults = PHASE1_DEFAULTS["ai"]["realtime"]
+        rt = ai_cfg.get("realtime")
+        if not isinstance(rt, dict):
+            rt = deepcopy(rt_defaults)
+            ai_cfg["realtime"] = rt
+        else:
+            for dk, dv in rt_defaults.items():
+                if dk not in rt or rt.get(dk) is None:
+                    rt[dk] = deepcopy(dv)
+        rt["enabled"] = _coerce_bool(rt.get("enabled", True), True)
+        rt["mode"] = str(rt.get("mode", "omni") or "omni").strip().lower()
+        rt["omni_mode"] = str(rt.get("omni_mode", "video") or "video").strip().lower()
+        rt["input_mode"] = str(
+            rt.get("input_mode", "fc_duplex") or "fc_duplex"
+        ).strip().lower()
+        pv_raw = rt.get("protocol_version", "5")
+        pv_txt = str(pv_raw).strip().lower()
+        if pv_txt in ("", "none", "null"):
+            pv_txt = "5"
+        elif pv_txt not in ("auto",):
+            try:
+                pv_txt = str(int(float(pv_txt)))
+            except (TypeError, ValueError):
+                pass
+        rt["protocol_version"] = pv_txt
+        rt["voice"] = str(
+            rt.get("voice", "builtin:ref_minicpm_signature_fix.wav")
+            or "builtin:ref_minicpm_signature_fix.wav"
+        ).strip()
+        rt["echo_mode"] = str(rt.get("echo_mode", "auto") or "auto").strip().lower()
+        for vkey in ("input_volume", "output_volume"):
+            val_f = _coerce_float(rt.get(vkey, rt_defaults[vkey]), float(rt_defaults[vkey]))
+            if val_f > 2.0 and val_f <= 100.0:
+                val_f = val_f / 100.0
+            rt[vkey] = round(val_f, 4)
+        rt["mic_gate_while_playing"] = _coerce_bool(
+            rt.get("mic_gate_while_playing", False), False
+        )
+        rt["allow_barge_in"] = _coerce_bool(rt.get("allow_barge_in", True), True)
+        rt["gate_tail_ms"] = _coerce_int(rt.get("gate_tail_ms", 200), 200)
+        idle_raw = rt.get("idle_timeout_s", 25)
+        rt["idle_timeout_s"] = _coerce_float(idle_raw, 25.0)
+        max_raw = rt.get("max_session_s", 180)
+        rt["max_session_s"] = _coerce_float(max_raw, 180.0)
+        rt["enable_video"] = _coerce_bool(rt.get("enable_video", True), True)
+        rt["video_jpeg_quality"] = _coerce_int(rt.get("video_jpeg_quality", 60), 60)
+        rt["fallback_to_legacy_voice"] = _coerce_bool(
+            rt.get("fallback_to_legacy_voice", True), True
+        )
+        rt["system_prompt"] = str(rt.get("system_prompt", "") or "")
 
     vis_cfg = out.get("vision")
     if isinstance(vis_cfg, dict):
@@ -497,6 +585,65 @@ def validate_config(cfg: dict[str, Any]) -> list[str]:
                     raise ValueError("ai.capabilities.temperature must be null or a number")
                 if temp_f < 0 or temp_f > 2:
                     raise ValueError("ai.capabilities.temperature must be between 0 and 2")
+        protocol = str(ai_cfg.get("protocol", "o5_realtime")).strip().lower()
+        if protocol not in VALID_AI_PROTOCOLS:
+            raise ValueError(f"ai.protocol must be one of {sorted(VALID_AI_PROTOCOLS)}")
+        rt_cfg = ai_cfg.get("realtime")
+        if isinstance(rt_cfg, dict):
+            rt_mode = str(rt_cfg.get("mode", "omni")).strip().lower()
+            if rt_mode not in VALID_O5_MODES:
+                raise ValueError(f"ai.realtime.mode must be one of {sorted(VALID_O5_MODES)}")
+            omni_mode = str(rt_cfg.get("omni_mode", "video")).strip().lower()
+            if omni_mode not in VALID_O5_OMNI_MODES:
+                raise ValueError(
+                    f"ai.realtime.omni_mode must be one of {sorted(VALID_O5_OMNI_MODES)}"
+                )
+            input_mode = str(rt_cfg.get("input_mode", "fc_duplex")).strip().lower()
+            if input_mode not in VALID_O5_INPUT_MODES:
+                raise ValueError(
+                    f"ai.realtime.input_mode must be one of {sorted(VALID_O5_INPUT_MODES)}"
+                )
+            pv = str(rt_cfg.get("protocol_version", "5")).strip().lower()
+            if pv not in VALID_O5_PROTOCOL_VERSIONS:
+                raise ValueError(
+                    f"ai.realtime.protocol_version must be one of {sorted(VALID_O5_PROTOCOL_VERSIONS)}"
+                )
+            echo_mode = str(rt_cfg.get("echo_mode", "auto")).strip().lower()
+            if echo_mode not in VALID_ECHO_MODES:
+                raise ValueError(
+                    f"ai.realtime.echo_mode must be one of {sorted(VALID_ECHO_MODES)}"
+                )
+            for vkey in ("input_volume", "output_volume"):
+                try:
+                    vval = float(rt_cfg.get(vkey, 0.65 if vkey == "output_volume" else 1.0))
+                except (TypeError, ValueError):
+                    raise ValueError(f"ai.realtime.{vkey} must be a number between 0 and 1")
+                if vval < 0.0 or vval > 100.0:
+                    raise ValueError(f"ai.realtime.{vkey} must be between 0 and 1")
+            try:
+                gate_tail = int(float(rt_cfg.get("gate_tail_ms", 200)))
+            except (TypeError, ValueError):
+                raise ValueError("ai.realtime.gate_tail_ms must be between 0 and 5000")
+            if gate_tail < 0 or gate_tail > 5000:
+                raise ValueError("ai.realtime.gate_tail_ms must be between 0 and 5000")
+            try:
+                idle_s = float(rt_cfg.get("idle_timeout_s", 25))
+            except (TypeError, ValueError):
+                raise ValueError("ai.realtime.idle_timeout_s must be between 1 and 3600")
+            if idle_s <= 0.0 or idle_s > 3600.0:
+                raise ValueError("ai.realtime.idle_timeout_s must be between 0 and 3600")
+            try:
+                max_s = float(rt_cfg.get("max_session_s", 180))
+            except (TypeError, ValueError):
+                raise ValueError("ai.realtime.max_session_s must be between 1 and 3600")
+            if max_s <= 0.0 or max_s > 3600.0:
+                raise ValueError("ai.realtime.max_session_s must be between 0 and 3600")
+            try:
+                jpeg_q = int(float(rt_cfg.get("video_jpeg_quality", 60)))
+            except (TypeError, ValueError):
+                raise ValueError("ai.realtime.video_jpeg_quality must be between 30 and 85")
+            if jpeg_q < 30 or jpeg_q > 85:
+                raise ValueError("ai.realtime.video_jpeg_quality must be between 30 and 85")
 
     alerts_cfg = cfg.get("alerts")
     if isinstance(alerts_cfg, dict):
@@ -567,7 +714,11 @@ def _apply_picoclaw_fallback(cfg: dict[str, Any], picoclaw_dir: Path | None) -> 
             _, chosen, chosen_key = candidates[0]
             if not ai_cfg.get("api_base"):
                 ai_cfg["api_base"] = str(chosen.get("api_base", "")).strip()
-            ai_cfg["model"] = str(chosen.get("model") or ai_cfg.get("model") or "MiniCPM-V-4.7-35B-A3B").strip()
+            protocol = str(ai_cfg.get("protocol", "o5_realtime") or "o5_realtime").strip().lower()
+            if protocol != "o5_realtime":
+                ai_cfg["model"] = str(chosen.get("model") or ai_cfg.get("model") or "MiniCPM-V-4.7-35B-A3B").strip()
+            elif not str(ai_cfg.get("model") or "").strip():
+                ai_cfg["model"] = "minicpm-o5-realtime"
             ai_cfg["api_key"] = chosen_key
             ai_cfg["auth_mode"] = "bearer"
 
@@ -602,6 +753,14 @@ def _apply_modelbest_binding(cfg: dict[str, Any], modelbest_dir: Path | None) ->
     ai_cfg["account"] = bound["account"]
     if not ai_cfg.get("api_base"):
         ai_cfg["api_base"] = f"{bound['base_url']}/v1"
+    if not str(ai_cfg.get("realtime_url") or "").strip():
+        from urllib.parse import urlsplit
+
+        parts = urlsplit(str(bound["base_url"]))
+        host = parts.netloc or parts.path
+        if host:
+            ws_scheme = "ws" if parts.scheme == "http" else "wss"
+            ai_cfg["realtime_url"] = f"{ws_scheme}://{host}/v1/realtime"
     return True
 
 
