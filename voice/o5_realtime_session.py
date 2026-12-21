@@ -51,6 +51,8 @@ DEFAULT_SYSTEM_PROMPT = (
     "门锁解锁等高风险操作需要等待用户在屏幕弹窗确认；受保护的关键供电实体严禁控制。"
 )
 TOOL_CALL_TIMEOUT_S = 6.0
+SHORT_SESSION_TEXT_IDLE_TIMEOUT_S = 2.8
+SHORT_SESSION_TICK_INTERVAL_S = 1.0
 BARGE_IN_DB_THRESHOLD = -35.0
 VIDEO_WIDTH = 512
 VIDEO_HEIGHT = 384
@@ -1401,18 +1403,43 @@ class O5OneShotVisionClient:
 
             deadline = time.monotonic() + total_timeout
             last_text_ts: float | None = None
+            next_tick_ts = time.monotonic() + SHORT_SESSION_TICK_INTERVAL_S
+            unit_index = 1
             while True:
                 now = time.monotonic()
                 if now >= deadline:
                     break
                 wait_for = deadline - now
                 if last_text_ts is not None:
-                    # Allow quick completion for gateways that only emit text deltas before close.
-                    wait_for = min(wait_for, max(0.05, 0.35 - (now - last_text_ts)))
+                    idle_remaining = (last_text_ts + SHORT_SESSION_TEXT_IDLE_TIMEOUT_S) - now
+                    if idle_remaining <= 0:
+                        # Fallback for gateways that stream text deltas without a final event.
+                        break
+                    wait_for = min(wait_for, max(0.05, idle_remaining))
+                tick_remaining = next_tick_ts - now
+                if tick_remaining <= 0:
+                    try:
+                        tick = codec.build_input_append(
+                            SILENT_UNIT_16K,
+                            None,
+                            force_listen=False,
+                        )
+                        await ws_send_json(ws, tick)
+                        unit_index += 1
+                    except Exception as exc:
+                        if text_parts:
+                            break
+                        raise O5RealtimeError(str(exc), code="connection_lost") from exc
+                    next_tick_ts = time.monotonic() + SHORT_SESSION_TICK_INTERVAL_S
+                    continue
+                wait_for = min(wait_for, max(0.05, tick_remaining))
                 try:
                     raw = await asyncio.wait_for(ws_recv(ws), timeout=wait_for)
                 except asyncio.TimeoutError:
-                    if last_text_ts is not None:
+                    if (
+                        last_text_ts is not None
+                        and (time.monotonic() - last_text_ts) >= SHORT_SESSION_TEXT_IDLE_TIMEOUT_S
+                    ):
                         break
                     continue
                 except Exception as exc:
@@ -1427,9 +1454,17 @@ class O5OneShotVisionClient:
                     if ev.text:
                         text_parts.append(ev.text)
                         last_text_ts = time.monotonic()
+                    if getattr(ev, "done", False):
+                        break
                     continue
-                if isinstance(ev, (ListenEvent, DoneEvent, ClosedEvent)):
+                if isinstance(ev, DoneEvent):
                     break
+                if isinstance(ev, ClosedEvent):
+                    break
+                if isinstance(ev, ListenEvent):
+                    if text_parts:
+                        break
+                    continue
                 if isinstance(ev, SpeakEvent):
                     continue
                 if isinstance(ev, ErrorEvent):

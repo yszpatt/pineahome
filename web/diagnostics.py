@@ -28,6 +28,9 @@ from voice.audio_mgr import pcm_bytes_to_wav_bytes
 
 logger = logging.getLogger(__name__)
 
+SHORT_SESSION_TEXT_IDLE_TIMEOUT_S = 2.8
+SHORT_SESSION_TICK_INTERVAL_S = 1.0
+
 
 def list_available_local_models(
     model_dirs: tuple[str | Path, ...] = ("/root/models", "/maixapp/share/model"),
@@ -504,16 +507,39 @@ def probe_o5_realtime(
                 media = codec.build_input_append(SILENT_UNIT_16K, [probe_jpeg], force_listen=False)
                 await ws_send_json(ws, media)
                 last_text_ts: float | None = None
+                next_tick_ts = time.monotonic() + SHORT_SESSION_TICK_INTERVAL_S
+                unit_index = 1
                 vision_error: tuple[str, str] | None = None
                 while time.monotonic() < deadline:
                     now = time.monotonic()
                     wait_for = deadline - now
                     if last_text_ts is not None:
-                        wait_for = min(wait_for, max(0.05, 0.35 - (now - last_text_ts)))
+                        idle_remaining = (last_text_ts + SHORT_SESSION_TEXT_IDLE_TIMEOUT_S) - now
+                        if idle_remaining <= 0:
+                            break
+                        wait_for = min(wait_for, max(0.05, idle_remaining))
+                    tick_remaining = next_tick_ts - now
+                    if tick_remaining <= 0:
+                        try:
+                            tick = codec.build_input_append(
+                                SILENT_UNIT_16K,
+                                None,
+                                force_listen=False,
+                            )
+                            await ws_send_json(ws, tick)
+                            unit_index += 1
+                        except Exception:
+                            break
+                        next_tick_ts = time.monotonic() + SHORT_SESSION_TICK_INTERVAL_S
+                        continue
+                    wait_for = min(wait_for, max(0.05, tick_remaining))
                     try:
                         raw = await asyncio.wait_for(ws_recv(ws), timeout=wait_for)
                     except asyncio.TimeoutError:
-                        if last_text_ts is not None:
+                        if (
+                            last_text_ts is not None
+                            and (time.monotonic() - last_text_ts) >= SHORT_SESSION_TEXT_IDLE_TIMEOUT_S
+                        ):
                             break
                         continue
                     except Exception:
@@ -525,13 +551,20 @@ def probe_o5_realtime(
                         if piece:
                             text_parts.append(piece)
                             last_text_ts = time.monotonic()
+                        if getattr(ev, "done", False):
+                            break
+                    elif name == "DoneEvent":
+                        break
+                    elif name == "ClosedEvent":
+                        break
+                    elif name == "ListenEvent":
+                        if text_parts:
+                            break
                     elif name == "ErrorEvent":
                         vision_error = (
                             str(getattr(ev, "code", "") or "server_error"),
                             str(getattr(ev, "message", "") or "服务端返回错误"),
                         )
-                        break
-                    elif name in ("ListenEvent", "DoneEvent", "ClosedEvent"):
                         break
                     elif name == "ToolCallEvent":
                         break

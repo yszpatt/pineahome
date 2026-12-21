@@ -23,7 +23,7 @@ import yaml
 from config import APP_DIR, deep_merge, load_config, validate_config
 from core.event_bus import EventBus
 from core.modelbest_auth import ModelBestDeviceSigner
-from core.o5_protocol import O5ProtocolCodec, open_o5_ws
+from core.o5_protocol import O5ProtocolCodec, SILENT_UNIT_16K, open_o5_ws
 from core.state_store import StateStore
 from ha.client import HomeAssistantClient
 from ha.tools import HAToolExecutor
@@ -31,7 +31,7 @@ from main import PineaHomeController
 from vision.vlm_client import VLMClient
 from voice.duplex_audio import HwRefCaptureBackend, SubbandAplayBackend
 from voice.intent_agent import VoiceIntentAgent
-from voice.o5_realtime_session import O5RealtimeSession
+from voice.o5_realtime_session import O5OneShotVisionClient, O5RealtimeSession
 from web.diagnostics import _redact_error_text, probe_o5_realtime
 from web.server import WebAdminServer
 
@@ -673,6 +673,187 @@ class RealtimeSessionReviewTests(unittest.TestCase):
         sess.run()
         init = ws.of_type("session.init")[0]["payload"]
         self.assertEqual(init["mode"], "full_duplex")
+
+
+class ShortSessionTruncationRegressionTests(unittest.TestCase):
+    def _make_session_ws(self):
+        from tests.test_o5_realtime_session import (
+            MockConnector as SessionConnector,
+            MockWS as SessionWS,
+        )
+
+        ws = SessionWS()
+        conn = SessionConnector(ws)
+        return ws, conn
+
+    def test_oneshot_waits_across_text_pause_and_honors_done(self) -> None:
+        for finish_mode in ("done_flag", "done_event"):
+            with self.subTest(finish_mode=finish_mode):
+                ws, conn = self._make_session_ws()
+                started = {"v": False}
+
+                def responder(w, data) -> None:
+                    kind = data.get("type")
+                    if kind == "session.init":
+                        w.push({"type": "session.created", "session_id": "sess-pause"})
+                    elif kind == "input.append" and not started["v"]:
+                        started["v"] = True
+                        loop = asyncio.get_running_loop()
+                        w.push({"type": "response.output.delta", "kind": "text", "text": "客厅里现在能看到"})
+                        if finish_mode == "done_flag":
+                            loop.call_later(
+                                0.6,
+                                w.push,
+                                {
+                                    "type": "response.output.delta",
+                                    "kind": "text",
+                                    "text": "电脑屏幕和书桌。",
+                                    "done": True,
+                                },
+                            )
+                        else:
+                            loop.call_later(
+                                0.6,
+                                w.push,
+                                {
+                                    "type": "response.output.delta",
+                                    "kind": "text",
+                                    "text": "电脑屏幕和书桌。",
+                                },
+                            )
+                            loop.call_later(0.65, w.push, {"type": "response.done"})
+
+                ws.responder = responder
+                client = O5OneShotVisionClient(
+                    _base_cfg({"ai": {"timeout_s": 4.0}}),
+                    connect_fn=conn,
+                )
+                t0 = time.monotonic()
+                res = client.run(
+                    "客厅里现在能看到什么？",
+                    [b"\xff\xd8frame\xff\xd9"],
+                    timeout_s=4.0,
+                    generate_audio=False,
+                )
+                elapsed = time.monotonic() - t0
+                self.assertEqual(res["text"], "客厅里现在能看到电脑屏幕和书桌。")
+                self.assertGreaterEqual(elapsed, 0.55)
+                self.assertLess(elapsed, 2.5)
+
+    def test_oneshot_ignores_early_listen_when_text_empty(self) -> None:
+        ws, conn = self._make_session_ws()
+        started = {"v": False}
+
+        def responder(w, data) -> None:
+            kind = data.get("type")
+            if kind == "session.init":
+                w.push({"type": "session.created", "session_id": "sess-listen"})
+            elif kind == "input.append" and not started["v"]:
+                started["v"] = True
+                loop = asyncio.get_running_loop()
+                w.push({"type": "response.output.delta", "kind": "listen"})
+                loop.call_later(
+                    0.2,
+                    w.push,
+                    {"type": "response.output.delta", "kind": "text", "text": "听到你的问题了"},
+                )
+                loop.call_later(
+                    0.25,
+                    w.push,
+                    {"type": "response.output.delta", "kind": "listen"},
+                )
+
+        ws.responder = responder
+        client = O5OneShotVisionClient(
+            _base_cfg({"ai": {"timeout_s": 4.0}}),
+            connect_fn=conn,
+        )
+        res = client.run("客厅里现在能看到什么？", timeout_s=4.0, generate_audio=False)
+        self.assertEqual(res["text"], "听到你的问题了")
+
+    def test_oneshot_sends_silent_tick_every_second_without_video(self) -> None:
+        ws, conn = self._make_session_ws()
+        started = {"v": False}
+
+        def responder(w, data) -> None:
+            kind = data.get("type")
+            if kind == "session.init":
+                w.push({"type": "session.created", "session_id": "sess-tick"})
+            elif kind == "input.append" and not started["v"]:
+                started["v"] = True
+                loop = asyncio.get_running_loop()
+                w.push({"type": "response.output.delta", "kind": "text", "text": "正在组织回复"})
+                loop.call_later(1.25, w.push, {"type": "response.done"})
+
+        ws.responder = responder
+        client = O5OneShotVisionClient(
+            _base_cfg({"ai": {"timeout_s": 4.0}}),
+            connect_fn=conn,
+        )
+        t0 = time.monotonic()
+        res = client.run(
+            "客厅里现在能看到什么？",
+            [b"\xff\xd8frame\xff\xd9"],
+            timeout_s=4.0,
+            generate_audio=False,
+        )
+        elapsed = time.monotonic() - t0
+        self.assertEqual(res["text"], "正在组织回复")
+        self.assertGreaterEqual(elapsed, 1.0)
+        appends = ws.of_type("input.append")
+        self.assertGreaterEqual(len(appends), 2)
+        self.assertTrue(appends[0]["input"].get("video_frames"))
+        tick_input = appends[1]["input"]
+        self.assertNotIn("video_frames", tick_input)
+        self.assertEqual(base64.b64decode(tick_input["audio"]), SILENT_UNIT_16K)
+        self.assertEqual(base64.b64decode(tick_input["audio"]), b"\x00" * 32000)
+
+    def test_probe_vision_receives_multi_delta_across_pause_and_ticks(self) -> None:
+        ws, conn = self._make_session_ws()
+        started = {"v": False}
+
+        def responder(w, data) -> None:
+            kind = data.get("type")
+            if kind == "session.init":
+                w.push({"type": "session.created", "session_id": "sess-probe-pause"})
+            elif kind == "input.append" and not started["v"]:
+                started["v"] = True
+                loop = asyncio.get_running_loop()
+                w.push({"type": "response.output.delta", "kind": "text", "text": "画面里能看到电脑屏幕，"})
+                loop.call_later(
+                    0.6,
+                    w.push,
+                    {"type": "response.output.delta", "kind": "text", "text": "一张书桌"},
+                )
+                loop.call_later(
+                    1.15,
+                    w.push,
+                    {
+                        "type": "response.output.delta",
+                        "kind": "text",
+                        "text": "和一台台灯。",
+                        "done": True,
+                    },
+                )
+
+        ws.responder = responder
+        res = probe_o5_realtime(
+            realtime_url="wss://api.modelbest.cn/v1/realtime",
+            api_key="sk-short-session-key",
+            probe_vision=True,
+            timeout_s=4.0,
+            connect_fn=conn,
+        )
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(
+            res["reply"], "画面里能看到电脑屏幕，一张书桌和一台台灯。"
+        )
+        appends = ws.of_type("input.append")
+        self.assertGreaterEqual(len(appends), 2)
+        tick_input = appends[1]["input"]
+        self.assertNotIn("video_frames", tick_input)
+        self.assertEqual(base64.b64decode(tick_input["audio"]), SILENT_UNIT_16K)
+
 
 
 class DegradedResetAndDiagnosticsRegressionTests(unittest.TestCase):
