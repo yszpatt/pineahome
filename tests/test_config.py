@@ -187,6 +187,101 @@ class ConfigTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             validate_config(bad_cfg)
 
+    def test_phase1_defaults_normalization_and_range_validation(self) -> None:
+        cfg = load_config(APP_DIR, picoclaw_dir=None, modelbest_dir=None, include_local=False)
+        self.assertEqual(cfg["ai"]["budget_reserve_pct"], 20)
+        self.assertTrue(cfg["ai"]["capabilities"]["multi_image"])
+        self.assertEqual(cfg["ai"]["capabilities"]["max_frames"], 3)
+        self.assertEqual(cfg["ai"]["capabilities"]["max_tokens_field"], "max_tokens")
+        self.assertAlmostEqual(cfg["ai"]["capabilities"]["temperature"], 0.2)
+        self.assertEqual(cfg["vision"]["privacy"]["cloud_upload_policy"], "by_mode")
+        self.assertEqual(cfg["vision"]["privacy"]["mode_upload_policy"]["home"], "ask_only")
+        self.assertEqual(cfg["vision"]["monitor"]["arming_mode"], "home")
+        self.assertEqual(cfg["vision"]["storage"]["db_path"], "data/events.db")
+        self.assertFalse(cfg["vision"]["storage"]["save_snapshots"])
+        self.assertEqual(cfg["alerts"]["ha_notify_min_severity"], "warning")
+
+        # sensitivity clamps into 0.01 ~ 0.5
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            base = yaml.safe_load((APP_DIR / "config.yaml").read_text(encoding="utf-8"))
+            (tmp_dir / "config.yaml").write_text(yaml.safe_dump(base), encoding="utf-8")
+            (tmp_dir / "config.local.yaml").write_text(
+                yaml.safe_dump(
+                    {
+                        "vision": {
+                            "motion": {"sensitivity": 0.95},
+                            "storage": {"save_snapshots": True},
+                        },
+                        "ai": {"capabilities": {"temperature": None}},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            loaded = load_config(tmp_dir, picoclaw_dir=None, modelbest_dir=None)
+            self.assertEqual(loaded["vision"]["motion"]["sensitivity"], 0.5)
+            self.assertFalse(loaded["vision"]["storage"]["save_snapshots"])
+            self.assertIsNone(loaded["ai"]["capabilities"]["temperature"])
+
+        bad_reserve = deep_merge(cfg, {"ai": {"budget_reserve_pct": 95}})
+        with self.assertRaises(ValueError):
+            validate_config(bad_reserve)
+        bad_arm = deep_merge(cfg, {"vision": {"monitor": {"arming_mode": "vacation"}}})
+        with self.assertRaises(ValueError):
+            validate_config(bad_arm)
+        bad_policy = deep_merge(cfg, {"vision": {"privacy": {"cloud_upload_policy": "cloud_all"}}})
+        with self.assertRaises(ValueError):
+            validate_config(bad_policy)
+        bad_mask = deep_merge(cfg, {"vision": {"privacy": {"privacy_masks": [[0.5, 0.5, 0.2, 0.8]]}}})
+        with self.assertRaises(ValueError):
+            validate_config(bad_mask)
+        bad_sev = deep_merge(cfg, {"alerts": {"ha_notify_min_severity": "critical"}})
+        with self.assertRaises(ValueError):
+            validate_config(bad_sev)
+        ok_mask = deep_merge(cfg, {"vision": {"privacy": {"privacy_masks": [[0.1, 0.2, 0.5, 0.6]]}}})
+        validate_config(ok_mask)
+
+    def test_picoclaw_fallback_recognizes_minicpm_o_as_multimodal(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            pico_dir = tmp_dir / ".picoclaw"
+            pico_dir.mkdir()
+            (pico_dir / "config.json").write_text(
+                json.dumps(
+                    {
+                        "model_list": [
+                            {
+                                "model_name": "minicpm-text-only",
+                                "model": "MiniCPM-Text",
+                                "api_base": "https://api.modelbest.cn/v1",
+                                "enabled": True,
+                            },
+                            {
+                                "model_name": "minicpm-o-4.5",
+                                "model": "MiniCPM-o-4.5",
+                                "api_base": "https://api.modelbest.cn/v1",
+                                "enabled": True,
+                            },
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (pico_dir / ".security.yml").write_text(
+                yaml.safe_dump(
+                    {
+                        "model_list": {
+                            "minicpm-text-only:0": {"api_keys": ["text-key"]},
+                            "minicpm-o-4.5:0": {"api_keys": ["omni-key"]},
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            cfg = load_config(APP_DIR, picoclaw_dir=pico_dir, modelbest_dir=None, include_local=False)
+            self.assertEqual(cfg["ai"]["model"], "MiniCPM-o-4.5")
+            self.assertEqual(cfg["ai"]["api_key"], "omni-key")
+
 
 if __name__ == "__main__":
     unittest.main()

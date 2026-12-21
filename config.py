@@ -3,6 +3,7 @@ from copy import deepcopy
 import json
 import os
 from pathlib import Path
+import re
 import tempfile
 from typing import Any
 
@@ -21,6 +22,258 @@ SECRET_PATHS: tuple[tuple[str, str], ...] = (
 )
 SECRET_MASK_SENTINEL = "__PINEA_SECRET_KEEP__"
 VALID_ASR_MODES = frozenset({"auto", "lan", "offline_first", "offline"})
+VALID_ARMING_MODES = frozenset({"home", "away", "night"})
+VALID_CLOUD_UPLOAD_POLICIES = frozenset({"off", "ask_only", "guard_and_ask", "by_mode"})
+VALID_JSON_MODES = frozenset({"prompt", "json_object"})
+VALID_MAX_TOKENS_FIELDS = frozenset({"max_tokens", "max_completion_tokens"})
+VALID_HA_NOTIFY_SEVERITIES = frozenset({"off", "info", "warning", "alert"})
+
+PHASE1_DEFAULTS: dict[str, Any] = {
+    "ai": {
+        "budget_reserve_pct": 20,
+        "capabilities": {
+            "multi_image": True,
+            "max_frames": 3,
+            "json_mode": "prompt",
+            "max_tokens": 350,
+            "max_tokens_field": "max_tokens",
+            "temperature": 0.2,
+        },
+    },
+    "vision": {
+        "privacy": {
+            "cloud_upload_policy": "by_mode",
+            "mode_upload_policy": {
+                "home": "ask_only",
+                "away": "guard_and_ask",
+                "night": "guard_and_ask",
+            },
+            "require_web_auth_for_media": True,
+            "privacy_masks": [],
+        },
+        "motion": {
+            "enabled": True,
+            "grid_size": [32, 24],
+            "sensitivity": 0.08,
+            "settle_delay_s": 1.5,
+        },
+        "frame_ring": {
+            "max_frames": 3,
+            "max_width": 512,
+            "jpeg_quality": 70,
+            "max_total_bytes": 153600,
+            "ttl_s": 60.0,
+        },
+        "monitor": {
+            "arming_mode": "home",
+            "scene_arming_map": {
+                "scene.leave_home": "away",
+                "scene.home_welcome": "home",
+                "scene.sleep_mode": "night",
+            },
+            "context_reuse_ttl_s": 30.0,
+            "change_digest": {"enabled": True, "cooldown_s": 300.0},
+        },
+        "schedule": {
+            "quiet_hours_enabled": True,
+            "quiet_start": "23:00",
+            "quiet_end": "07:30",
+            "suppress_speaker_in_quiet": True,
+        },
+        "storage": {
+            "db_path": "data/events.db",
+            "max_events": 500,
+            "retention_days": 7,
+            "save_snapshots": False,
+        },
+    },
+    "alerts": {
+        "ha_notify_min_severity": "warning",
+    },
+}
+
+_TIME_HHMM_RE = re.compile(r"^([01]\d|2[0-3]):[0-5]\d$")
+
+
+def _coerce_bool(val: Any, default: bool = False) -> bool:
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, (int, float)):
+        return bool(val)
+    if isinstance(val, str):
+        low = val.strip().lower()
+        if low in ("", "0", "false", "no", "off", "none", "null"):
+            return False
+        if low in ("1", "true", "yes", "on"):
+            return True
+    return default if val is None else bool(val)
+
+
+def _coerce_float(val: Any, default: float) -> float:
+    try:
+        return float(val)
+    except (TypeError, ValueError):
+        return default
+
+
+def _coerce_int(val: Any, default: int) -> int:
+    try:
+        return int(float(val))
+    except (TypeError, ValueError):
+        return default
+
+
+def _normalize_phase1_fields(cfg: dict[str, Any]) -> dict[str, Any]:
+    """Fill Phase 1 defaults and coerce UI-submitted fields into clean primitives."""
+    out = deep_merge(PHASE1_DEFAULTS, cfg) if isinstance(cfg, dict) else deepcopy(PHASE1_DEFAULTS)
+    ai_cfg = out.get("ai")
+    if isinstance(ai_cfg, dict):
+        ai_cfg["budget_reserve_pct"] = _coerce_int(ai_cfg.get("budget_reserve_pct", 20), 20)
+        caps = ai_cfg.get("capabilities")
+        if not isinstance(caps, dict):
+            caps = deepcopy(PHASE1_DEFAULTS["ai"]["capabilities"])
+            ai_cfg["capabilities"] = caps
+        caps["multi_image"] = _coerce_bool(caps.get("multi_image", True), True)
+        caps["max_frames"] = max(1, _coerce_int(caps.get("max_frames", 3), 3))
+        caps["json_mode"] = str(caps.get("json_mode", "prompt") or "prompt").strip().lower()
+        caps["max_tokens"] = max(1, _coerce_int(caps.get("max_tokens", 350), 350))
+        caps["max_tokens_field"] = str(
+            caps.get("max_tokens_field", "max_tokens") or "max_tokens"
+        ).strip()
+        temp = caps.get("temperature", 0.2)
+        if temp is None or (isinstance(temp, str) and temp.strip() == ""):
+            caps["temperature"] = None
+        else:
+            caps["temperature"] = _coerce_float(temp, 0.2)
+
+    vis_cfg = out.get("vision")
+    if isinstance(vis_cfg, dict):
+        privacy = vis_cfg.get("privacy")
+        if not isinstance(privacy, dict):
+            privacy = deepcopy(PHASE1_DEFAULTS["vision"]["privacy"])
+            vis_cfg["privacy"] = privacy
+        privacy["cloud_upload_policy"] = str(
+            privacy.get("cloud_upload_policy", "by_mode") or "by_mode"
+        ).strip().lower()
+        mode_map = privacy.get("mode_upload_policy")
+        if not isinstance(mode_map, dict):
+            mode_map = deepcopy(PHASE1_DEFAULTS["vision"]["privacy"]["mode_upload_policy"])
+            privacy["mode_upload_policy"] = mode_map
+        privacy["mode_upload_policy"] = {
+            str(k).strip().lower(): str(v or "").strip().lower()
+            for k, v in mode_map.items()
+        }
+        privacy["require_web_auth_for_media"] = _coerce_bool(
+            privacy.get("require_web_auth_for_media", True), True
+        )
+        masks = privacy.get("privacy_masks")
+        if masks is None:
+            masks = []
+        if isinstance(masks, (list, tuple)):
+            norm_masks: list[Any] = []
+            for item in masks:
+                if isinstance(item, (list, tuple)):
+                    norm_masks.append([x for x in item])
+                else:
+                    norm_masks.append(item)
+            privacy["privacy_masks"] = norm_masks
+        else:
+            privacy["privacy_masks"] = masks
+
+        motion = vis_cfg.get("motion")
+        if not isinstance(motion, dict):
+            motion = deepcopy(PHASE1_DEFAULTS["vision"]["motion"])
+            vis_cfg["motion"] = motion
+        motion["enabled"] = _coerce_bool(motion.get("enabled", True), True)
+        grid = motion.get("grid_size", [32, 24])
+        if isinstance(grid, (list, tuple)) and len(grid) == 2:
+            motion["grid_size"] = [
+                max(1, _coerce_int(grid[0], 32)),
+                max(1, _coerce_int(grid[1], 24)),
+            ]
+        else:
+            motion["grid_size"] = [32, 24]
+        sens = _coerce_float(motion.get("sensitivity", 0.08), 0.08)
+        motion["sensitivity"] = round(max(0.01, min(0.5, sens)), 4)
+        motion["settle_delay_s"] = max(
+            0.0, _coerce_float(motion.get("settle_delay_s", 1.5), 1.5)
+        )
+
+        ring = vis_cfg.get("frame_ring")
+        if not isinstance(ring, dict):
+            ring = deepcopy(PHASE1_DEFAULTS["vision"]["frame_ring"])
+            vis_cfg["frame_ring"] = ring
+        ring["max_frames"] = max(1, _coerce_int(ring.get("max_frames", 3), 3))
+        ring["max_width"] = max(16, _coerce_int(ring.get("max_width", 512), 512))
+        ring["jpeg_quality"] = max(
+            1, min(95, _coerce_int(ring.get("jpeg_quality", 70), 70))
+        )
+        ring["max_total_bytes"] = max(
+            1024, _coerce_int(ring.get("max_total_bytes", 153600), 153600)
+        )
+        ring["ttl_s"] = max(1.0, _coerce_float(ring.get("ttl_s", 60.0), 60.0))
+
+        monitor = vis_cfg.get("monitor")
+        if not isinstance(monitor, dict):
+            monitor = deepcopy(PHASE1_DEFAULTS["vision"]["monitor"])
+            vis_cfg["monitor"] = monitor
+        monitor["arming_mode"] = str(
+            monitor.get("arming_mode", "home") or "home"
+        ).strip().lower()
+        scene_map = monitor.get("scene_arming_map")
+        if not isinstance(scene_map, dict):
+            scene_map = deepcopy(PHASE1_DEFAULTS["vision"]["monitor"]["scene_arming_map"])
+            monitor["scene_arming_map"] = scene_map
+        monitor["scene_arming_map"] = {
+            str(k).strip(): str(v or "").strip().lower() for k, v in scene_map.items()
+        }
+        monitor["context_reuse_ttl_s"] = max(
+            0.0, _coerce_float(monitor.get("context_reuse_ttl_s", 30.0), 30.0)
+        )
+        change_digest = monitor.get("change_digest")
+        if not isinstance(change_digest, dict):
+            change_digest = deepcopy(PHASE1_DEFAULTS["vision"]["monitor"]["change_digest"])
+            monitor["change_digest"] = change_digest
+        change_digest["enabled"] = _coerce_bool(change_digest.get("enabled", True), True)
+        change_digest["cooldown_s"] = max(
+            0.0, _coerce_float(change_digest.get("cooldown_s", 300.0), 300.0)
+        )
+
+        schedule = vis_cfg.get("schedule")
+        if not isinstance(schedule, dict):
+            schedule = deepcopy(PHASE1_DEFAULTS["vision"]["schedule"])
+            vis_cfg["schedule"] = schedule
+        schedule["quiet_hours_enabled"] = _coerce_bool(
+            schedule.get("quiet_hours_enabled", True), True
+        )
+        schedule["quiet_start"] = str(schedule.get("quiet_start", "23:00") or "23:00").strip()
+        schedule["quiet_end"] = str(schedule.get("quiet_end", "07:30") or "07:30").strip()
+        schedule["suppress_speaker_in_quiet"] = _coerce_bool(
+            schedule.get("suppress_speaker_in_quiet", True), True
+        )
+
+        storage = vis_cfg.get("storage")
+        if not isinstance(storage, dict):
+            storage = deepcopy(PHASE1_DEFAULTS["vision"]["storage"])
+            vis_cfg["storage"] = storage
+        storage["db_path"] = str(
+            storage.get("db_path", "data/events.db") or "data/events.db"
+        ).strip()
+        storage["max_events"] = max(1, _coerce_int(storage.get("max_events", 500), 500))
+        storage["retention_days"] = max(
+            0, _coerce_int(storage.get("retention_days", 7), 7)
+        )
+        # Privacy redline: never allow camera frames to be persisted to disk.
+        storage["save_snapshots"] = False
+
+    alerts_cfg = out.get("alerts")
+    if not isinstance(alerts_cfg, dict):
+        alerts_cfg = deepcopy(PHASE1_DEFAULTS["alerts"])
+        out["alerts"] = alerts_cfg
+    alerts_cfg["ha_notify_min_severity"] = str(
+        alerts_cfg.get("ha_notify_min_severity", "warning") or "warning"
+    ).strip().lower()
+    return out
 
 
 def deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
@@ -121,6 +374,138 @@ def validate_config(cfg: dict[str, Any]) -> list[str]:
         if conf_th < 0.05 or conf_th > 0.99:
             raise ValueError("vision.confidence_threshold must be between 0.05 and 0.99")
 
+        motion_cfg = vision_cfg.get("motion")
+        if isinstance(motion_cfg, dict):
+            try:
+                sens = float(motion_cfg.get("sensitivity", 0.08))
+            except (TypeError, ValueError):
+                sens = 0.08
+            motion_cfg["sensitivity"] = round(max(0.01, min(0.5, sens)), 4)
+            grid = motion_cfg.get("grid_size", [32, 24])
+            if (
+                not isinstance(grid, (list, tuple))
+                or len(grid) != 2
+                or any(isinstance(v, bool) or not isinstance(v, (int, float)) or v < 1 for v in grid)
+            ):
+                raise ValueError("vision.motion.grid_size must be [width, height] positive numbers")
+            if float(motion_cfg.get("settle_delay_s", 1.5)) < 0:
+                raise ValueError("vision.motion.settle_delay_s must be >= 0")
+
+        privacy_cfg = vision_cfg.get("privacy")
+        if isinstance(privacy_cfg, dict):
+            policy = str(privacy_cfg.get("cloud_upload_policy", "by_mode")).strip().lower()
+            if policy not in VALID_CLOUD_UPLOAD_POLICIES:
+                raise ValueError(
+                    f"vision.privacy.cloud_upload_policy must be one of {sorted(VALID_CLOUD_UPLOAD_POLICIES)}"
+                )
+            mode_map = privacy_cfg.get("mode_upload_policy")
+            if isinstance(mode_map, dict):
+                for mode_key, mode_policy in mode_map.items():
+                    if str(mode_policy).strip().lower() not in VALID_CLOUD_UPLOAD_POLICIES:
+                        raise ValueError(
+                            f"vision.privacy.mode_upload_policy.{mode_key} must be one of "
+                            f"{sorted(VALID_CLOUD_UPLOAD_POLICIES)}"
+                        )
+            masks = privacy_cfg.get("privacy_masks", [])
+            if not isinstance(masks, list):
+                raise ValueError("vision.privacy.privacy_masks must be a list of [x1, y1, x2, y2]")
+            for idx, box in enumerate(masks):
+                if not isinstance(box, (list, tuple)) or len(box) != 4:
+                    raise ValueError(f"vision.privacy.privacy_masks[{idx}] must have 4 numbers")
+                try:
+                    x1, y1, x2, y2 = (float(v) for v in box)
+                except (TypeError, ValueError):
+                    raise ValueError(f"vision.privacy.privacy_masks[{idx}] must be numeric")
+                if not (0.0 <= x1 < x2 <= 1.0 and 0.0 <= y1 < y2 <= 1.0):
+                    raise ValueError(
+                        f"vision.privacy.privacy_masks[{idx}] must be normalized and satisfy "
+                        "0 <= x1 < x2 <= 1 and 0 <= y1 < y2 <= 1"
+                    )
+
+        monitor_cfg = vision_cfg.get("monitor")
+        if isinstance(monitor_cfg, dict):
+            arming = str(monitor_cfg.get("arming_mode", "home")).strip().lower()
+            if arming not in VALID_ARMING_MODES:
+                raise ValueError(
+                    f"vision.monitor.arming_mode must be one of {sorted(VALID_ARMING_MODES)}"
+                )
+            scene_map = monitor_cfg.get("scene_arming_map")
+            if isinstance(scene_map, dict):
+                for scene_key, scene_mode in scene_map.items():
+                    if str(scene_mode).strip().lower() not in VALID_ARMING_MODES:
+                        raise ValueError(
+                            f"vision.monitor.scene_arming_map[{scene_key}] must be one of "
+                            f"{sorted(VALID_ARMING_MODES)}"
+                        )
+
+        schedule_cfg = vision_cfg.get("schedule")
+        if isinstance(schedule_cfg, dict):
+            for tkey in ("quiet_start", "quiet_end"):
+                tval = str(schedule_cfg.get(tkey, "")).strip()
+                if tval and not _TIME_HHMM_RE.match(tval):
+                    raise ValueError(f"vision.schedule.{tkey} must be HH:MM")
+
+        ring_cfg = vision_cfg.get("frame_ring")
+        if isinstance(ring_cfg, dict):
+            if int(ring_cfg.get("max_frames", 3)) < 1:
+                raise ValueError("vision.frame_ring.max_frames must be >= 1")
+            if int(ring_cfg.get("max_width", 512)) < 16:
+                raise ValueError("vision.frame_ring.max_width must be >= 16")
+            q = int(ring_cfg.get("jpeg_quality", 70))
+            if q < 1 or q > 95:
+                raise ValueError("vision.frame_ring.jpeg_quality must be between 1 and 95")
+            if int(ring_cfg.get("max_total_bytes", 153600)) < 1024:
+                raise ValueError("vision.frame_ring.max_total_bytes must be >= 1024")
+            if float(ring_cfg.get("ttl_s", 60.0)) <= 0:
+                raise ValueError("vision.frame_ring.ttl_s must be > 0")
+
+        storage_cfg = vision_cfg.get("storage")
+        if isinstance(storage_cfg, dict):
+            if bool(storage_cfg.get("save_snapshots", False)):
+                raise ValueError("vision.storage.save_snapshots is locked to false")
+            if int(storage_cfg.get("max_events", 500)) < 1:
+                raise ValueError("vision.storage.max_events must be >= 1")
+            if int(storage_cfg.get("retention_days", 7)) < 0:
+                raise ValueError("vision.storage.retention_days must be >= 0")
+
+    ai_cfg = cfg.get("ai", {})
+    if ai_cfg:
+        reserve = ai_cfg.get("budget_reserve_pct", 20)
+        try:
+            reserve_f = float(reserve)
+        except (TypeError, ValueError):
+            raise ValueError("ai.budget_reserve_pct must be a number between 0 and 90")
+        if reserve_f < 0 or reserve_f > 90:
+            raise ValueError("ai.budget_reserve_pct must be between 0 and 90")
+        caps = ai_cfg.get("capabilities")
+        if isinstance(caps, dict):
+            if str(caps.get("json_mode", "prompt")).strip().lower() not in VALID_JSON_MODES:
+                raise ValueError(f"ai.capabilities.json_mode must be one of {sorted(VALID_JSON_MODES)}")
+            if str(caps.get("max_tokens_field", "max_tokens")).strip() not in VALID_MAX_TOKENS_FIELDS:
+                raise ValueError(
+                    f"ai.capabilities.max_tokens_field must be one of {sorted(VALID_MAX_TOKENS_FIELDS)}"
+                )
+            if int(caps.get("max_frames", 3)) < 1:
+                raise ValueError("ai.capabilities.max_frames must be >= 1")
+            if int(caps.get("max_tokens", 350)) < 1:
+                raise ValueError("ai.capabilities.max_tokens must be >= 1")
+            temp = caps.get("temperature", 0.2)
+            if temp is not None:
+                try:
+                    temp_f = float(temp)
+                except (TypeError, ValueError):
+                    raise ValueError("ai.capabilities.temperature must be null or a number")
+                if temp_f < 0 or temp_f > 2:
+                    raise ValueError("ai.capabilities.temperature must be between 0 and 2")
+
+    alerts_cfg = cfg.get("alerts")
+    if isinstance(alerts_cfg, dict):
+        sev = str(alerts_cfg.get("ha_notify_min_severity", "warning")).strip().lower()
+        if sev not in VALID_HA_NOTIFY_SEVERITIES:
+            raise ValueError(
+                f"alerts.ha_notify_min_severity must be one of {sorted(VALID_HA_NOTIFY_SEVERITIES)}"
+            )
+
     return warnings
 
 
@@ -172,8 +557,10 @@ def _apply_picoclaw_fallback(cfg: dict[str, Any], picoclaw_dir: Path | None) -> 
                 continue
             key = _extract_security_key(sec_models, mname)
             if key and api_base:
-                # Prefer multimodal MiniCPM-V models over text-only variants
-                score = 0 if ("minicpm-v" in mname.lower() or "minicpm-v" in mid.lower()) else 1
+                # Prefer multimodal MiniCPM-V / MiniCPM-o models over text-only variants
+                mm_tokens = ("minicpm-v", "minicpm-o")
+                is_mm = any(tok in mname.lower() or tok in mid.lower() for tok in mm_tokens)
+                score = 0 if is_mm else 1
                 candidates.append((score, item, key))
         if candidates:
             candidates.sort(key=lambda x: x[0])
@@ -232,6 +619,7 @@ def load_config(
     local_cfg = _read_yaml_dict(root / "config.local.yaml") if include_local else {}
     merged = deep_merge(base_cfg, local_cfg)
     _apply_env_overrides(merged)
+    merged = _normalize_phase1_fields(merged)
 
     mb_path = Path(modelbest_dir) if modelbest_dir is not None else None
     _apply_modelbest_binding(merged, mb_path)
@@ -359,7 +747,7 @@ def _normalize_config_types(cfg: dict[str, Any]) -> dict[str, Any]:
         for fkey in ("health_interval_s", "temp_throttle_c", "temp_recover_c", "ram_warn_pct", "cmm_warn_pct"):
             if fkey in wd_cfg:
                 wd_cfg[fkey] = float(wd_cfg[fkey])
-    return out
+    return _normalize_phase1_fields(out)
 
 
 def save_local_config(
