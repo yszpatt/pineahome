@@ -47,6 +47,79 @@ class VisionRulesAndVLMTests(unittest.TestCase):
         self.assertEqual([t.rule_id for t in trigs], ["pet_on_sofa"])
         self.assertTrue(trigs[0].require_vlm)
 
+    def test_welcome_home_rearms_after_pet_on_sofa_then_idle(self) -> None:
+        engine = SpatialRuleEngine(self.cfg)
+        sofa_pet = [Detection("cat", 0.85, (0.35, 0.55, 0.55, 0.78))]
+        person_only = [Detection("person", 0.9, (0.1, 0.2, 0.3, 0.9))]
+
+        # Idle long enough, then pet jumps on sofa -> pet_on_sofa fires.
+        self.assertEqual(engine.evaluate([], now=0.0), [])
+        self.assertEqual(engine.evaluate([], now=190.0), [])
+        self.assertEqual(engine.evaluate(sofa_pet, now=191.0), [])
+        trigs = engine.evaluate(sofa_pet, now=193.0)
+        self.assertEqual([t.rule_id for t in trigs], ["pet_on_sofa"])
+
+        # Person appears while pet is still present -> must not trigger welcome_home.
+        self.assertEqual(engine.evaluate(person_only + sofa_pet, now=195.0), [])
+
+        # Pet leaves and room returns to idle at t=200; 150s idle < 180s -> no trigger.
+        self.assertEqual(engine.evaluate([], now=200.0), [])
+        self.assertEqual(engine.evaluate(person_only, now=350.0), [])
+
+        # Fresh idle period >= threshold, then person enters -> welcome_home fires again.
+        self.assertEqual(engine.evaluate([], now=351.0), [])
+        self.assertEqual(engine.evaluate([], now=531.0), [])
+        trigs2 = engine.evaluate(person_only, now=532.0)
+        self.assertEqual([t.rule_id for t in trigs2], ["welcome_home"])
+
+    def test_welcome_home_pet_rearm_bypasses_prior_cooldown_once(self) -> None:
+        engine = SpatialRuleEngine(self.cfg)
+        sofa_pet = [Detection("dog", 0.85, (0.35, 0.55, 0.55, 0.78))]
+        person_only = [Detection("person", 0.9, (0.1, 0.2, 0.3, 0.9))]
+
+        # First welcome_home starts the 300s cooldown.
+        self.assertEqual(engine.evaluate([], now=0.0), [])
+        trigs1 = engine.evaluate(person_only, now=190.0)
+        self.assertEqual([t.rule_id for t in trigs1], ["welcome_home"])
+
+        # Person leaves, pet triggers pet_on_sofa, then leaves; idle starts at t=200.
+        self.assertEqual(engine.evaluate([], now=191.0), [])
+        self.assertEqual(engine.evaluate(sofa_pet, now=195.0), [])
+        trigs_pet = engine.evaluate(sofa_pet, now=197.0)
+        self.assertEqual([t.rule_id for t in trigs_pet], ["pet_on_sofa"])
+        self.assertEqual(engine.evaluate([], now=200.0), [])
+
+        # At t=381 the idle threshold (181s) is met even though 300s cooldown from
+        # the first welcome_home has not elapsed; re-arm must allow welcome_home.
+        trigs2 = engine.evaluate(person_only, now=381.0)
+        self.assertEqual([t.rule_id for t in trigs2], ["welcome_home"])
+
+        # Person standing still must not re-trigger on subsequent frames.
+        self.assertEqual(engine.evaluate(person_only, now=382.0), [])
+        self.assertEqual(engine.evaluate(person_only, now=383.0), [])
+
+    def test_welcome_home_requires_idle_threshold_after_pet_leaves(self) -> None:
+        engine = SpatialRuleEngine(self.cfg)
+        sofa_pet = [Detection("cat", 0.85, (0.35, 0.55, 0.55, 0.78))]
+        person_only = [Detection("person", 0.9, (0.1, 0.2, 0.3, 0.9))]
+
+        self.assertEqual(engine.evaluate([], now=0.0), [])
+        self.assertEqual(engine.evaluate([], now=190.0), [])
+        self.assertEqual(engine.evaluate(sofa_pet, now=191.0), [])
+        trigs_pet = engine.evaluate(sofa_pet, now=193.0)
+        self.assertEqual([t.rule_id for t in trigs_pet], ["pet_on_sofa"])
+        # Person arrives while pet still on sofa: no welcome_home.
+        self.assertEqual(engine.evaluate(person_only + sofa_pet, now=194.0), [])
+        # Pet leaves -> idle starts at t=200.
+        self.assertEqual(engine.evaluate([], now=200.0), [])
+        # 179s idle < 180s -> no welcome_home.
+        self.assertEqual(engine.evaluate(person_only, now=379.0), [])
+        # Leave and stay idle >= threshold -> welcome_home fires on return.
+        self.assertEqual(engine.evaluate([], now=380.0), [])
+        self.assertEqual(engine.evaluate([], now=560.0), [])
+        trigs2 = engine.evaluate(person_only, now=561.0)
+        self.assertEqual([t.rule_id for t in trigs2], ["welcome_home"])
+
     def test_fall_guard_disabled_by_default_and_works_when_enabled(self) -> None:
         engine = SpatialRuleEngine(self.cfg)
         wide_low = [Detection("person", 0.88, (0.2, 0.65, 0.7, 0.90))]  # w=0.5, h=0.25 -> ar=2.0
