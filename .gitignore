@@ -34,6 +34,7 @@ recordings/
 *.log
 *.wav
 !assets/audio/*.wav
+!assets/voice/*.wav
 *.mp4
 *.avi
 

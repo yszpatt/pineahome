@@ -36,6 +36,7 @@ voice:
   local_speaker_enabled: true
   local_speaker_gain: 45         # 保守安全默认 (0~90)，播放前先设增益再解静音 DAC MUTE
   guard_prompt_mode: "static_wav" # "off" | "static_wav" | "voxcpm2" | "ha_speaker"
+  tts_ref_audio: "builtin:zh-female-calm.wav" # VoxCPM2 统一固定参考音色（"none" 可关闭）
   voxcpm_dynamic_fallback: true
   audio_assets_dir: "assets/audio"
   duplex:
@@ -69,7 +70,7 @@ ai:
     input_mode: "fc_duplex"      # "fc_duplex" (支持 HA 工具调用) | "full_duplex"
     protocol_version: "5"        # "5" | "4" | "3" | "auto"
     audio_output_format: "auto"  # "auto" | "f32le" | "pcm16"
-    voice: "builtin:ref_minicpm_signature_fix.wav"
+    voice: "builtin:zh-female-calm.wav"
     echo_mode: "auto"            # "auto" | "hwref" | "axfixed" | "subband" | "gate" | "half_duplex" | "off"
     input_volume: 1.0            # 0.0 ~ 1.0 麦克风软件增益
     output_volume: 0.65          # 0.0 ~ 1.0 扬声器增益（保守默认防啸叫）

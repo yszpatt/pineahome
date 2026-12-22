@@ -19,6 +19,7 @@ from core.modelbest_auth import (
 from core.o5_protocol import (
     AudioDeltaEvent,
     ClosedEvent,
+    DEFAULT_VOICE,
     DoneEvent,
     ErrorEvent,
     ListenEvent,
@@ -44,6 +45,7 @@ from core.o5_protocol import (
 )
 from vision.vlm_client import is_cloud_upload_allowed
 from voice.duplex_audio import DuplexAudioPipeline
+from voice.voice_ref import load_reference_wav_bytes
 
 logger = logging.getLogger(__name__)
 
@@ -52,6 +54,7 @@ DEFAULT_SYSTEM_PROMPT = (
     "用简洁友好的中文自然语音回复（一般不超过40字）。"
     "门锁解锁等高风险操作需要等待用户在屏幕弹窗确认；受保护的关键供电实体严禁控制。"
 )
+DEFAULT_CONNECT_TIMEOUT_S = 6.5
 TOOL_CALL_TIMEOUT_S = 6.0
 SHORT_SESSION_TEXT_IDLE_TIMEOUT_S = 2.8
 SHORT_SESSION_TICK_INTERVAL_S = 1.0
@@ -339,6 +342,7 @@ class O5RealtimeSession:
             budget_guard = kwargs.pop("budget_check", None)
         if on_state is None:
             on_state = kwargs.pop("state_callback", None)
+        self.base_dir = kwargs.pop("base_dir", None)
 
         self.cfg = cfg
         self.store = store
@@ -364,7 +368,7 @@ class O5RealtimeSession:
         connect_timeout = (
             connect_timeout_s
             if connect_timeout_s is not None
-            else float(_rt_cfg(cfg).get("connect_timeout_s", 15.0) or 15.0)
+            else float(_rt_cfg(cfg).get("connect_timeout_s", DEFAULT_CONNECT_TIMEOUT_S) or DEFAULT_CONNECT_TIMEOUT_S)
         )
         self._connect_timeout_s = max(1.0, connect_timeout)
 
@@ -373,7 +377,7 @@ class O5RealtimeSession:
         self.omni_mode = str(rt.get("omni_mode", "video") or "video").strip().lower()
         self.mode = normalize_o5_mode(rt.get("mode", "full_duplex"), "full_duplex")
         self.input_mode = str(rt.get("input_mode", "fc_duplex") or "fc_duplex").strip().lower()
-        self.voice = str(rt.get("voice", "builtin:ref_minicpm_signature_fix.wav") or "")
+        self.voice = str(rt.get("voice", DEFAULT_VOICE) or DEFAULT_VOICE)
         self.enable_video = bool(rt.get("enable_video", True))
         self.video_jpeg_quality = int(rt.get("video_jpeg_quality", 60) or 60)
         self.idle_timeout_s = float(rt.get("idle_timeout_s", 25.0) or 25.0)
@@ -1102,6 +1106,7 @@ class O5RealtimeSession:
         budget_charged = True
         max_attempts = 1 + self._connect_retries
         secret_key = str(_ai_cfg(self.cfg).get("api_key", "") or "")
+        tts_ref_wav = load_reference_wav_bytes(self.voice, base_dir=self.base_dir)
         ws: Any = None
         receiver_task: asyncio.Task[Any] | None = None
         sender_task: asyncio.Task[Any] | None = None
@@ -1152,6 +1157,7 @@ class O5RealtimeSession:
                         tools=self._available_tools(),
                         generate_audio=True,
                         voice=self.voice,
+                        tts_prompt_audio_wav=tts_ref_wav,
                         mode=self.mode,
                         omni_mode=self.omni_mode,
                         input_mode=self.input_mode,
@@ -1215,6 +1221,16 @@ class O5RealtimeSession:
                                 await asyncio.to_thread(open_fn)
                             except Exception as exc:
                                 logger.debug("duplex audio open failed: %s", exc)
+                        if self.store is not None and getattr(audio, "on_mic_level", None) is None:
+                            def _push_mic_db(db: float) -> None:
+                                try:
+                                    self.store.update_voice(mic_db=round(float(db), 1))
+                                except Exception:
+                                    pass
+                            try:
+                                audio.on_mic_level = _push_mic_db
+                            except Exception:
+                                pass
                         self._ready_ts = self._clock()
                         self._last_activity_ts = self._ready_ts
                         self._privacy_was_on = self._privacy_snapshot()
@@ -1334,6 +1350,15 @@ class O5RealtimeSession:
                     self.stop_reason = ""
                     self._stop_event.clear()
                     self._async_stop.clear()
+                    if self.store is not None:
+                        try:
+                            self.store.update_voice(
+                                open=True,
+                                phase="connecting",
+                                reply="连接较慢，正在重试...",
+                            )
+                        except Exception:
+                            pass
                     await self._interruptible_sleep(0.15)
                     if self._external_stop or self._stop_event.is_set():
                         self.outcome = "cancelled"
@@ -1363,7 +1388,7 @@ class O5RealtimeSession:
                     }.get(self.stop_reason, "completed")
                 else:
                     self.outcome = "failed"
-            if self.store is not None:
+            if self.store is not None and self.outcome != "failed":
                 try:
                     self.store.update_voice(open=False, phase="idle", mic_db=-60.0)
                 except Exception:
@@ -1510,16 +1535,19 @@ class O5OneShotVisionClient:
             ws_url,
             headers,
             connect_fn=self._connect_fn,
-            timeout_s=min(15.0, total_timeout),
+            timeout_s=min(8.0, total_timeout),
         )
         ws = None
         try:
-            ws = await asyncio.wait_for(stream_ctx.__aenter__(), timeout=min(15.0, total_timeout))
+            ws = await asyncio.wait_for(stream_ctx.__aenter__(), timeout=min(8.0, total_timeout))
+            voice_spec = str(rt.get("voice", DEFAULT_VOICE) or DEFAULT_VOICE)
+            tts_ref_wav = load_reference_wav_bytes(voice_spec) if generate_audio else None
             init_msg = codec.build_session_init(
                 combined_system,
                 tools=None,
                 generate_audio=bool(generate_audio),
-                voice=str(rt.get("voice", "builtin:ref_minicpm_signature_fix.wav") or ""),
+                voice=voice_spec,
+                tts_prompt_audio_wav=tts_ref_wav,
                 mode="full_duplex",
                 omni_mode=omni_mode,
                 input_mode="full_duplex",
@@ -1612,9 +1640,9 @@ class O5OneShotVisionClient:
                 if isinstance(ev, DoneEvent):
                     raw_ev = getattr(ev, "raw", {}) or {}
                     done_text = str(raw_ev.get("text") or "") if isinstance(raw_ev, dict) else ""
-                    if done_text.strip():
-                        # llama.cpp-omni emits one response.done per 1s input unit; a
-                        # text-bearing done only ends that unit's chunk, not the turn.
+                    if done_text.strip() or (not text_parts and unit_index < 3):
+                        # llama.cpp-omni emits one response.done per 1s input unit; skip
+                        # text-bearing chunk ends and early empty unit acks before reply starts.
                         continue
                     break
                 if isinstance(ev, ClosedEvent):

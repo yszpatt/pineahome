@@ -642,9 +642,12 @@ class AudioManager:
 
                 chunks: list[bytes] = []
                 vad_buf = bytearray()
+                floor_samples: list[float] = []
                 start_ts = time.monotonic()
                 speech_seen = False
+                speech_start_ts = start_ts
                 last_voice_ts = start_ts
+                active_streak = 0
 
                 while (time.monotonic() - start_ts) < self.record_max_s:
                     if cancel_event is not None and cancel_event.is_set():
@@ -661,11 +664,33 @@ class AudioManager:
                         now = time.monotonic()
                         if on_level is not None:
                             on_level(db)
-                        if db > self.silence_threshold_db:
-                            speech_seen = True
+                        if len(floor_samples) < 3:
+                            floor_samples.append(db)
+                        if len(floor_samples) >= 2:
+                            sorted_floor = sorted(floor_samples)
+                            ambient_db = sorted_floor[len(sorted_floor) // 2]
+                            eff_threshold = max(
+                                self.silence_threshold_db,
+                                min(-26.0, ambient_db + 4.5),
+                            )
+                        else:
+                            eff_threshold = self.silence_threshold_db
+                        if db > eff_threshold:
+                            active_streak += 1
                             last_voice_ts = now
-                        elif speech_seen and (now - last_voice_ts) >= self.silence_stop_s:
-                            break
+                            if not speech_seen and (
+                                active_streak >= 2 or db > eff_threshold + 6.0
+                            ):
+                                speech_seen = True
+                                speech_start_ts = now
+                        else:
+                            active_streak = 0
+                            if (
+                                speech_seen
+                                and (now - speech_start_ts) >= 0.35
+                                and (now - last_voice_ts) >= self.silence_stop_s
+                            ):
+                                break
 
                 try:
                     rec.finish()

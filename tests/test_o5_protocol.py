@@ -31,10 +31,12 @@ from core.o5_protocol import (
     QueueDoneEvent,
     ReadyEvent,
     SILENT_UNIT_16K,
+    SILENT_UNIT_16K_F32,
     SpeakEvent,
     StateEvent,
     TextDeltaEvent,
     ToolCallEvent,
+    UNIT_BYTES_16K_F32,
     UNIT_BYTES_16K_PCM16,
     float32_to_pcm16,
     pad_audio_unit_16k,
@@ -184,11 +186,29 @@ class O5CodecTests(unittest.TestCase):
         self.assertEqual(p["mode"], "full_duplex")
         self.assertEqual(p["omniMode"], "video")
         self.assertEqual(p["voice"], DEFAULT_VOICE)
+        self.assertEqual(DEFAULT_VOICE, "builtin:zh-female-calm.wav")
+        self.assertNotIn("tts_prompt_audio", p)
+        self.assertNotIn("tts_prompt_audio", p["config"])
         self.assertEqual(p["protocolVersion"], "5")
         self.assertFalse(p["generate_audio"])
         self.assertFalse(p["config"]["generate_audio"])
         self.assertEqual(p["config"]["input_mode"], "fc_duplex")
         self.assertEqual(len(p["tools"]), 1)
+
+        fake_wav = b"RIFF\x24\x00\x00\x00WAVEfmt "
+        msg_ref = codec.build_session_init(
+            "hi",
+            generate_audio=True,
+            voice=DEFAULT_VOICE,
+            tts_prompt_audio_wav=fake_wav,
+        )
+        expected_obj = {
+            "source": "base64",
+            "format": "wav",
+            "data": base64.b64encode(fake_wav).decode("ascii"),
+        }
+        self.assertEqual(msg_ref["payload"]["tts_prompt_audio"], expected_obj)
+        self.assertEqual(msg_ref["payload"]["config"]["tts_prompt_audio"], expected_obj)
 
         codec4 = O5ProtocolCodec("4")
         msg4 = codec4.build_session_init("hi", generate_audio=True, protocol_version="4")
@@ -196,6 +216,8 @@ class O5CodecTests(unittest.TestCase):
         self.assertEqual(msg4["payload"]["mode"], "full_duplex")
 
     def test_input_append_silent_unit_and_frames(self) -> None:
+        import math
+
         codec = O5ProtocolCodec("5")
         silent = codec.build_input_append(b"", None)
         self.assertEqual(silent["type"], "input.append")
@@ -203,19 +225,32 @@ class O5CodecTests(unittest.TestCase):
         self.assertEqual(inp["sample_rate"], 16000)
         self.assertEqual(inp["max_slice_nums"], 1)
         decoded = base64.b64decode(inp["audio"])
-        self.assertEqual(len(decoded), UNIT_BYTES_16K_PCM16)
-        self.assertEqual(decoded, b"\x00" * 32000)
+        self.assertEqual(len(decoded), UNIT_BYTES_16K_F32)
+        self.assertEqual(decoded, SILENT_UNIT_16K_F32)
         self.assertEqual(inp["audio_base64"], inp["audio"])
         self.assertNotIn("video_frames", inp)
 
+        # Negative PCM16 samples (-1..-128) must encode to finite float32 (never NaN/Inf).
+        neg_pcm = struct.pack("<128h", *range(-128, 0))
+        neg_msg = codec.build_input_append(neg_pcm, None)
+        neg_f32 = base64.b64decode(neg_msg["input"]["audio"])
+        self.assertEqual(len(neg_f32), 128 * 4)
+        neg_vals = struct.unpack("<128f", neg_f32)
+        self.assertTrue(all(math.isfinite(v) and -1.0 <= v <= 1.0 for v in neg_vals))
+
+        # Explicit pcm16 wire format remains available for backward compatibility.
+        raw_pcm = b"\x01\x02" * 16000
+        pcm_msg = codec.build_input_append(raw_pcm, None, input_format="pcm16")
+        self.assertEqual(base64.b64decode(pcm_msg["input"]["audio"]), raw_pcm)
+
         jpeg = b"\xff\xd8masked-frame\xff\xd9"
         with_frame = codec.build_input_append(
-            b"\x01\x02" * 16000,
+            raw_pcm,
             [jpeg],
             force_listen=True,
         )
         i2 = with_frame["input"]
-        self.assertEqual(len(base64.b64decode(i2["audio"])), 32000)
+        self.assertEqual(len(base64.b64decode(i2["audio"])), UNIT_BYTES_16K_F32)
         self.assertEqual(base64.b64decode(i2["video_frames"][0]), jpeg)
         self.assertTrue(i2["force_listen"])
         self.assertEqual(i2["max_slice_nums"], 1)

@@ -112,7 +112,7 @@ class TTSRouter:
     def _get_voxcpm(self) -> Any:
         with self._lock:
             if self.voxcpm_client is None and not self._injected_voxcpm:
-                self.voxcpm_client = VoxCPMClient(self._cfg)
+                self.voxcpm_client = VoxCPMClient(self._cfg, base_dir=self.base_dir)
             return self.voxcpm_client
 
     def resolve_prompt_wav(self, prompt_id: str) -> Path | None:

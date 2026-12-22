@@ -23,7 +23,7 @@ import yaml
 from config import APP_DIR, deep_merge, load_config, validate_config
 from core.event_bus import EventBus
 from core.modelbest_auth import ModelBestDeviceSigner
-from core.o5_protocol import O5ProtocolCodec, SILENT_UNIT_16K, open_o5_ws
+from core.o5_protocol import O5ProtocolCodec, SILENT_UNIT_16K, SILENT_UNIT_16K_F32, open_o5_ws
 from core.state_store import StateStore
 from ha.client import HomeAssistantClient
 from ha.tools import HAToolExecutor
@@ -877,8 +877,8 @@ class ShortSessionTruncationRegressionTests(unittest.TestCase):
         self.assertTrue(appends[0]["input"].get("video_frames"))
         tick_input = appends[1]["input"]
         self.assertNotIn("video_frames", tick_input)
-        self.assertEqual(base64.b64decode(tick_input["audio"]), SILENT_UNIT_16K)
-        self.assertEqual(base64.b64decode(tick_input["audio"]), b"\x00" * 32000)
+        self.assertEqual(base64.b64decode(tick_input["audio"]), SILENT_UNIT_16K_F32)
+        self.assertEqual(base64.b64decode(tick_input["audio"]), b"\x00" * 64000)
 
     def test_probe_vision_receives_multi_delta_across_pause_and_ticks(self) -> None:
         ws, conn = self._make_session_ws()
@@ -924,7 +924,34 @@ class ShortSessionTruncationRegressionTests(unittest.TestCase):
         self.assertGreaterEqual(len(appends), 2)
         tick_input = appends[1]["input"]
         self.assertNotIn("video_frames", tick_input)
-        self.assertEqual(base64.b64decode(tick_input["audio"]), SILENT_UNIT_16K)
+        self.assertEqual(base64.b64decode(tick_input["audio"]), SILENT_UNIT_16K_F32)
+
+    def test_oneshot_survives_empty_early_done_event_before_text(self) -> None:
+        ws, conn = self._make_session_ws()
+        started = {"v": False}
+
+        def responder(w, data) -> None:
+            kind = data.get("type")
+            if kind == "session.init":
+                w.push({"type": "session.created", "session_id": "sess-early-done"})
+            elif kind == "input.append" and not started["v"]:
+                started["v"] = True
+                loop = asyncio.get_running_loop()
+                # Empty DoneEvent before any TextDeltaEvent must not end the turn prematurely.
+                w.push({"type": "response.done", "text": ""})
+                loop.call_later(
+                    0.35,
+                    w.push,
+                    {"type": "response.output.delta", "kind": "text", "text": "已收到你的问题", "done": True},
+                )
+
+        ws.responder = responder
+        client = O5OneShotVisionClient(
+            _base_cfg({"ai": {"timeout_s": 4.0}}),
+            connect_fn=conn,
+        )
+        res = client.run("你好", timeout_s=4.0, generate_audio=False)
+        self.assertEqual(res["text"], "已收到你的问题")
 
 
 

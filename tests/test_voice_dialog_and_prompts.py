@@ -855,8 +855,120 @@ class StaticPromptAssetsTests(unittest.TestCase):
             dur = len(pcm) / float(sr * ch * sw)
             self.assertGreaterEqual(dur, 0.3, path.name)
             self.assertLessEqual(dur, 10.0, path.name)
-            self.assertGreater(compute_rms_db(pcm), -45.0, path.name)
+            self.assertGreater(compute_rms_db(pcm), -24.0, path.name)
+            samples = struct.unpack(f"<{len(pcm) // 2}h", pcm)
+            peak = max(abs(x) for x in samples) / 32768.0
+            self.assertLessEqual(peak, 0.80, f"{path.name} peak too high: {peak:.3f}")
         self.assertLessEqual(total_bytes, 3 * 1024 * 1024)
+
+
+class VoiceRefAndDiagnosticsRegressionTests(unittest.TestCase):
+    def test_voice_ref_resolution_caching_and_helpers(self) -> None:
+        from voice.voice_ref import (
+            DEFAULT_VOICE_REF,
+            build_o5_tts_prompt_audio,
+            build_voxcpm_ref_audio_uri,
+            load_reference_wav_bytes,
+            resolve_reference_wav_path,
+        )
+
+        self.assertEqual(DEFAULT_VOICE_REF, "builtin:zh-female-calm.wav")
+        path = resolve_reference_wav_path(DEFAULT_VOICE_REF, base_dir=APP_DIR)
+        self.assertIsNotNone(path)
+        assert path is not None
+        self.assertEqual(path.name, "zh-female-calm.wav")
+        self.assertIsNone(resolve_reference_wav_path("none", base_dir=APP_DIR))
+        self.assertIsNone(resolve_reference_wav_path("builtin:../secret.wav", base_dir=APP_DIR))
+
+        b1 = load_reference_wav_bytes(DEFAULT_VOICE_REF, base_dir=APP_DIR)
+        b2 = load_reference_wav_bytes(DEFAULT_VOICE_REF, base_dir=APP_DIR)
+        self.assertIsNotNone(b1)
+        assert b1 is not None
+        self.assertIs(b1, b2)
+        obj = build_o5_tts_prompt_audio(b1)
+        self.assertEqual(obj["source"], "base64")
+        self.assertEqual(obj["format"], "wav")
+        self.assertTrue(build_voxcpm_ref_audio_uri(b1).startswith("data:audio/wav;base64,"))
+        self.assertIsNone(build_o5_tts_prompt_audio(b"not-a-wav"))
+        self.assertIsNone(build_voxcpm_ref_audio_uri(b"not-a-wav"))
+
+    def test_voxcpm_attaches_default_ref_audio_and_allows_opt_out(self) -> None:
+        pcm = synthesize_tone_pcm(440.0, duration_s=0.1, sample_rate=48000)
+        stream_wav = _make_streaming_wav(pcm, sample_rate=48000)
+        sess = MagicMock()
+        sess.post.return_value = _FakeSSEResp(_sse_lines(stream_wav))
+        cfg = {"ai": {"api_base": "https://api.modelbest.cn/v1", "api_key": "sk-test-ref"}}
+        client = VoxCPMClient(cfg, session=sess, base_dir=APP_DIR)
+        client.synthesize("测试默认音色")
+        body_with_ref = json.loads(sess.post.call_args.kwargs["data"].decode("utf-8"))
+        self.assertIn("ref_audio", body_with_ref)
+        self.assertTrue(body_with_ref["ref_audio"].startswith("data:audio/wav;base64,"))
+
+        sess.post.return_value = _FakeSSEResp(_sse_lines(stream_wav))
+        client.synthesize("关闭参考音色", reference_wav=b"")
+        body_no_ref = json.loads(sess.post.call_args.kwargs["data"].decode("utf-8"))
+        self.assertNotIn("ref_audio", body_no_ref)
+
+    def test_clean_asr_transcript_filters_tags_and_punctuation_noise(self) -> None:
+        from voice.asr_client import clean_asr_transcript
+
+        self.assertEqual(clean_asr_transcript("。"), "")
+        self.assertEqual(clean_asr_transcript("  ...？！ "), "")
+        self.assertEqual(clean_asr_transcript("<|zh|><|NEUTRAL|><|Speech|>。"), "")
+        self.assertEqual(clean_asr_transcript("<|zh|><|HAPPY|>打开客厅灯"), "打开客厅灯")
+
+    def test_voice_overlay_distinguishes_service_error_from_unrecognized(self) -> None:
+        from tests.test_ui_layout import MockCanvas
+        from ui.overlays.voice_overlay import render_voice_overlay
+        from ui.theme import AssetCache, HitMap
+
+        canvas = MockCanvas()
+        hm = HitMap()
+        assets = AssetCache(loader=lambda p: p.name)
+
+        render_voice_overlay(
+            canvas,
+            {"voice_status": {"open": True, "mode": "realtime", "phase": "error", "error": "连接超时"}},
+            hm,
+            assets,
+        )
+        texts_rt = [op[3] for op in canvas.ops if op[0] == "str"]
+        self.assertIn("对话连接异常", texts_rt)
+
+        canvas.ops.clear()
+        hm.clear()
+        render_voice_overlay(
+            canvas,
+            {"voice_status": {"open": True, "mode": "legacy", "phase": "error", "error": "未能听清您说的内容"}},
+            hm,
+            assets,
+        )
+        texts_rec = [op[3] for op in canvas.ops if op[0] == "str"]
+        self.assertIn("未能听清", texts_rec)
+
+        canvas.ops.clear()
+        hm.clear()
+        render_voice_overlay(
+            canvas,
+            {"voice_status": {"open": True, "mode": "legacy", "phase": "error", "error": "语音处理失败: network down"}},
+            hm,
+            assets,
+        )
+        texts_svc = [op[3] for op in canvas.ops if op[0] == "str"]
+        self.assertIn("语音服务异常", texts_svc)
+
+    def test_normalize_prompt_pcm16_balances_quiet_and_caps_loud(self) -> None:
+        from scripts.gen_prompt_wavs import normalize_prompt_pcm16
+
+        quiet = synthesize_tone_pcm(440.0, duration_s=0.5, volume=0.05, sample_rate=16000)
+        q_norm, q_rms, q_peak = normalize_prompt_pcm16(quiet, 16000, target_rms_db=-18.0, max_peak_db=-2.0)
+        self.assertGreater(q_rms, compute_rms_db(quiet))
+        self.assertLessEqual(q_peak, 0.80)
+        self.assertGreater(len(q_norm), 0)
+
+        loud = synthesize_tone_pcm(440.0, duration_s=0.5, volume=0.98, sample_rate=16000)
+        _l_norm, _l_rms, l_peak = normalize_prompt_pcm16(loud, 16000, target_rms_db=-18.0, max_peak_db=-2.0)
+        self.assertLessEqual(l_peak, 0.80)
 
 
 if __name__ == "__main__":

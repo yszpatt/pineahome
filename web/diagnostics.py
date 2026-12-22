@@ -558,8 +558,8 @@ def probe_o5_realtime(
                         done_text = (
                             str(raw_ev.get("text") or "") if isinstance(raw_ev, dict) else ""
                         )
-                        if done_text.strip():
-                            # Per-unit chunk completion; final done carries empty text.
+                        if done_text.strip() or (not text_parts and unit_index < 3):
+                            # Per-unit chunk completion or early empty ack before reply starts.
                             continue
                         break
                     elif name == "ClosedEvent":

@@ -482,7 +482,7 @@
       omni_mode: "video",
       input_mode: "fc_duplex",
       protocol_version: "5",
-      voice: "builtin:ref_minicpm_signature_fix.wav",
+      voice: "builtin:zh-female-calm.wav",
       echo_mode: "auto",
       input_volume: 1.0,
       output_volume: 0.65,
@@ -656,7 +656,12 @@
             </div>
             <div class="field">
               <label for="ai-rt-voice">音色 (voice)</label>
-              <input id="ai-rt-voice" type="text" value="${esc(rt.voice || "builtin:ref_minicpm_signature_fix.wav")}" placeholder="builtin:ref_minicpm_signature_fix.wav" />
+              <input id="ai-rt-voice" list="voice-ref-presets" type="text" value="${esc(rt.voice || "builtin:zh-female-calm.wav")}" placeholder="builtin:zh-female-calm.wav" />
+              <datalist id="voice-ref-presets">
+                <option value="builtin:zh-female-calm.wav"></option>
+                <option value="builtin:ref_minicpm_signature_fix.wav"></option>
+                <option value="builtin:zh-female-bright.wav"></option>
+              </datalist>
             </div>
             <div class="field">
               <label for="ai-rt-echo-mode">回声消除模式 (echo_mode)</label>
@@ -978,6 +983,10 @@
             <input id="v-voxcpm-fallback" type="checkbox" ${v.voxcpm_dynamic_fallback !== false ? "checked" : ""} />
           </label>
           <div class="field">
+            <label for="v-tts-ref-audio">统一参考音色 (tts_ref_audio)</label>
+            <input id="v-tts-ref-audio" list="voice-ref-presets" type="text" value="${esc(v.tts_ref_audio || "builtin:zh-female-calm.wav")}" placeholder="builtin:zh-female-calm.wav" />
+          </div>
+          <div class="field">
             <label for="v-audio-assets-dir">静态音频目录 (audio_assets_dir)</label>
             <input id="v-audio-assets-dir" type="text" value="${esc(v.audio_assets_dir || "assets/audio")}" placeholder="assets/audio" />
           </div>
@@ -1068,6 +1077,7 @@
       markDirty();
     });
     $("v-guard-prompt-mode").addEventListener("change", (e) => { v.guard_prompt_mode = e.target.value; markDirty(); });
+    $("v-tts-ref-audio").addEventListener("input", (e) => { v.tts_ref_audio = e.target.value.trim(); markDirty(); });
     $("v-voxcpm-fallback").addEventListener("change", (e) => { v.voxcpm_dynamic_fallback = e.target.checked; markDirty(); });
     $("v-audio-assets-dir").addEventListener("input", (e) => { v.audio_assets_dir = e.target.value.trim(); markDirty(); });
     $("v-duplex-route").addEventListener("input", (e) => { dup.hwref_route = Number(e.target.value || 0); markDirty(); });

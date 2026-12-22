@@ -591,6 +591,7 @@ class WebAdminServer:
                     "local_speaker_enabled": bool(getattr(ctrl.audio, "local_speaker_enabled", True)),
                     "local_speaker_gain": int(getattr(ctrl.audio, "local_speaker_gain", 45)),
                     "guard_prompt_mode": str(getattr(ctrl.tts, "guard_prompt_mode", "static_wav")),
+                    "tts_ref_audio": str((cfg.get("voice") or {}).get("tts_ref_audio", "builtin:zh-female-calm.wav")),
                     "voxcpm_dynamic_fallback": bool(getattr(ctrl.tts, "voxcpm_dynamic_fallback", True)),
                     "audio_assets_dir": str((cfg.get("voice") or {}).get("audio_assets_dir", "assets/audio")),
                     "duplex": dict((cfg.get("voice") or {}).get("duplex") or {"hwref_route": 3, "hwref_play_rate": 48000}),
@@ -687,6 +688,7 @@ class WebAdminServer:
                 "local_speaker_enabled": bool(v_cfg.get("local_speaker_enabled", True)),
                 "local_speaker_gain": int(v_cfg.get("local_speaker_gain", 45)),
                 "guard_prompt_mode": str(v_cfg.get("guard_prompt_mode", "static_wav")),
+                "tts_ref_audio": str(v_cfg.get("tts_ref_audio", "builtin:zh-female-calm.wav")),
                 "voxcpm_dynamic_fallback": bool(v_cfg.get("voxcpm_dynamic_fallback", True)),
                 "audio_assets_dir": str(v_cfg.get("audio_assets_dir", "assets/audio")),
                 "duplex": dict(v_cfg.get("duplex") or {"hwref_route": 3, "hwref_play_rate": 48000}),
@@ -1009,6 +1011,7 @@ class WebAdminServer:
                 api_key=api_key,
                 device_signer=signer,
                 session=self.diag_session,
+                base_dir=self.base_dir,
             )
             try:
                 res = client.synthesize(msg)

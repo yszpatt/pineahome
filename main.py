@@ -678,6 +678,7 @@ class PineaHomeController:
             vlm_client=self.vlm,
             audio_mgr=self.audio,
             manage_wake=False,
+            base_dir=self.base_dir,
             on_state=self._on_realtime_state,
         )
 
@@ -734,10 +735,14 @@ class PineaHomeController:
             if not outcome:
                 outcome = "completed" if was_ready else "failed"
             if outcome == "failed":
+                if self._voice_cancel.is_set():
+                    self.store.update_voice(open=False, phase="idle", error="")
+                    return "cancelled"
                 err = str(getattr(session, "last_error", "") or "实时对话连接失败")
                 logger.info("o5 realtime unavailable (%s); fallback_to_legacy=%s", err, fallback)
                 if fallback:
                     self.store.update_voice(
+                        open=True,
                         phase="listening",
                         mode="legacy",
                         degraded=True,
@@ -747,7 +752,7 @@ class PineaHomeController:
                     )
                     return "fallback"
                 self.realtime_state = "idle"
-                self.store.update_voice(phase="error", error=err)
+                self.store.update_voice(open=True, phase="error", error=err)
                 return "failed"
             if outcome in ("privacy", "cancelled"):
                 self.store.update_voice(open=False, phase="idle", error="")
@@ -756,8 +761,12 @@ class PineaHomeController:
             return outcome
         except Exception as exc:
             logger.warning("o5 realtime session error: %s", exc)
+            if self._voice_cancel.is_set():
+                self.store.update_voice(open=False, phase="idle", error="")
+                return "cancelled"
             if fallback:
                 self.store.update_voice(
+                    open=True,
                     phase="listening",
                     mode="legacy",
                     degraded=True,
@@ -766,7 +775,7 @@ class PineaHomeController:
                     status="degraded",
                 )
                 return "fallback"
-            self.store.update_voice(phase="error", error=f"实时对话失败: {exc}")
+            self.store.update_voice(open=True, phase="error", error=f"实时对话失败: {exc}")
             return "failed"
         finally:
             with self._realtime_lock:
@@ -780,7 +789,10 @@ class PineaHomeController:
                 branch = self._run_o5_realtime_branch()
                 if branch != "fallback":
                     return
+                if self._voice_cancel.is_set():
+                    return
                 self.store.update_voice(
+                    open=True,
                     phase="listening", mode="legacy", degraded=True, error="",
                     transcript="", reply="实时对话不可用，已切换本地语音",
                 )
@@ -789,7 +801,7 @@ class PineaHomeController:
                     mode="legacy", phase="listening", degraded=False, status="", error=""
                 )
             self.audio.play_tone("start")
-            pytime.sleep(0.06)
+            pytime.sleep(0.15)
             pcm = self.audio.record_utterance(
                 on_level=lambda db: self.store.update_voice(mic_db=round(db, 1)),
                 cancel_event=self._voice_cancel,
@@ -797,22 +809,23 @@ class PineaHomeController:
             if self._voice_cancel.is_set():
                 return
             if not pcm or len(pcm) < 6400:
-                self.store.update_voice(phase="error", error="未检测到有效语音输入")
+                self.store.update_voice(open=True, phase="error", error="未检测到有效语音，请靠近麦克风重试")
                 return
 
-            self.store.update_voice(phase="recognizing")
+            self.store.update_voice(open=True, phase="recognizing")
             transcript = self.asr.transcribe_pcm(pcm)
             if not transcript:
-                self.store.update_voice(phase="error", error="未能识别出有效内容")
+                self.store.update_voice(open=True, phase="error", error="未能听清您说的内容，请再说一次")
                 return
 
-            self.store.update_voice(phase="thinking", transcript=transcript)
+            self.store.update_voice(open=True, phase="thinking", transcript=transcript)
             result = self.agent.handle_text(transcript)
-            self.store.update_voice(phase="speaking", reply=result.reply)
+            self.store.update_voice(open=True, phase="speaking", reply=result.reply)
             self.tts.speak(result.reply, priority="normal")
         except Exception as exc:
             logger.warning("Voice flow error: %s", exc)
-            self.store.update_voice(phase="error", error=f"语音处理失败: {exc}")
+            if not self._voice_cancel.is_set():
+                self.store.update_voice(open=True, phase="error", error=f"语音处理失败: {exc}")
         finally:
             if not self.store.snapshot()["privacy_mode"]:
                 self.wake_listener.resume()

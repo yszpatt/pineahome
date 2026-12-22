@@ -46,6 +46,7 @@ PHASE1_DEFAULTS: dict[str, Any] = {
         "local_speaker_enabled": True,
         "local_speaker_gain": 45,
         "guard_prompt_mode": "static_wav",
+        "tts_ref_audio": "builtin:zh-female-calm.wav",
         "voxcpm_dynamic_fallback": True,
         "audio_assets_dir": "assets/audio",
         "duplex": {
@@ -74,7 +75,7 @@ PHASE1_DEFAULTS: dict[str, Any] = {
             "input_mode": "fc_duplex",
             "protocol_version": "5",
             "audio_output_format": "auto",
-            "voice": "builtin:ref_minicpm_signature_fix.wav",
+            "voice": "builtin:zh-female-calm.wav",
             "echo_mode": "auto",
             "input_volume": 1.0,
             "output_volume": 0.65,
@@ -277,6 +278,10 @@ def _normalize_phase1_fields(cfg: dict[str, Any]) -> dict[str, Any]:
         voice_cfg["guard_prompt_mode"] = str(
             voice_cfg.get("guard_prompt_mode", "static_wav") or "static_wav"
         ).strip().lower()
+        voice_cfg["tts_ref_audio"] = str(
+            voice_cfg.get("tts_ref_audio", "builtin:zh-female-calm.wav")
+            or "builtin:zh-female-calm.wav"
+        ).strip()
         voice_cfg["voxcpm_dynamic_fallback"] = _coerce_bool(
             voice_cfg.get("voxcpm_dynamic_fallback", True), True
         )
@@ -354,8 +359,8 @@ def _normalize_phase1_fields(cfg: dict[str, Any]) -> dict[str, Any]:
             rt.get("audio_output_format", "auto") or "auto"
         ).strip().lower()
         rt["voice"] = str(
-            rt.get("voice", "builtin:ref_minicpm_signature_fix.wav")
-            or "builtin:ref_minicpm_signature_fix.wav"
+            rt.get("voice", "builtin:zh-female-calm.wav")
+            or "builtin:zh-female-calm.wav"
         ).strip()
         rt["echo_mode"] = str(rt.get("echo_mode", "auto") or "auto").strip().lower()
         for vkey in ("input_volume", "output_volume"):

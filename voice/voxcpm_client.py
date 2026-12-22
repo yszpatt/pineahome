@@ -14,7 +14,10 @@ import http.client
 import inspect
 import json
 import logging
+from pathlib import Path
 import re
+import socket
+import ssl
 import struct
 import time
 from typing import Any, Callable
@@ -23,6 +26,7 @@ from urllib.request import Request
 
 from core.modelbest_auth import load_modelbest_signer
 from core.o5_protocol import resample_pcm16
+from voice.voice_ref import DEFAULT_VOICE_REF, load_reference_wav_bytes
 
 logger = logging.getLogger(__name__)
 
@@ -323,9 +327,16 @@ class VoxCPMClient:
         timeout_s: float | None = None,
         session: Any = None,
         opener: Callable[..., Any] | None = None,
+        base_dir: Path | str | None = None,
+        ref_audio: str | None = None,
     ) -> None:
         self._cfg = cfg if isinstance(cfg, dict) else {}
         ai_cfg = self._cfg.get("ai", {}) if isinstance(self._cfg.get("ai"), dict) else {}
+        v_cfg = self._cfg.get("voice", {}) if isinstance(self._cfg.get("voice"), dict) else {}
+        rt_cfg = ai_cfg.get("realtime", {}) if isinstance(ai_cfg.get("realtime"), dict) else {}
+        self.base_dir = Path(base_dir) if base_dir is not None else None
+        self._explicit_ref_audio = ref_audio
+        self.ref_audio_spec = self._resolve_ref_audio_spec(v_cfg, rt_cfg)
         self.speech_url = str(speech_url or _derive_speech_url(self._cfg)).strip()
         self.model = str(model or DEFAULT_VOXCPM_MODEL).strip() or DEFAULT_VOXCPM_MODEL
         self.api_key = str(
@@ -346,10 +357,23 @@ class VoxCPMClient:
         ):
             self.device_signer = load_modelbest_signer()
 
+    def _resolve_ref_audio_spec(self, v_cfg: dict[str, Any], rt_cfg: dict[str, Any]) -> str:
+        if self._explicit_ref_audio is not None:
+            return str(self._explicit_ref_audio).strip()
+        for val in (v_cfg.get("tts_ref_audio"), rt_cfg.get("voice")):
+            if val is not None:
+                text = str(val).strip()
+                if text:
+                    return text
+        return DEFAULT_VOICE_REF
+
     def apply_config(self, cfg: dict[str, Any]) -> None:
-        """Hot-reload endpoint, credentials, and timeout from latest config."""
+        """Hot-reload endpoint, credentials, reference voice, and timeout from latest config."""
         self._cfg = cfg if isinstance(cfg, dict) else {}
         ai_cfg = self._cfg.get("ai", {}) if isinstance(self._cfg.get("ai"), dict) else {}
+        v_cfg = self._cfg.get("voice", {}) if isinstance(self._cfg.get("voice"), dict) else {}
+        rt_cfg = ai_cfg.get("realtime", {}) if isinstance(ai_cfg.get("realtime"), dict) else {}
+        self.ref_audio_spec = self._resolve_ref_audio_spec(v_cfg, rt_cfg)
         self.speech_url = _derive_speech_url(self._cfg)
         self.api_key = str(ai_cfg.get("api_key", "") or "").strip()
         self.auth_mode = str(ai_cfg.get("auth_mode", "") or "").strip()
@@ -562,7 +586,28 @@ class VoxCPMClient:
             target = f"{target}?{parts.query}"
         conn: http.client.HTTPConnection
         if scheme == "https":
-            conn = http.client.HTTPSConnection(parts.hostname, parts.port or 443, timeout=timeout_s)
+            port = parts.port or 443
+            conn = http.client.HTTPSConnection(parts.hostname, port, timeout=timeout_s)
+            if ":" not in parts.hostname:
+                try:
+                    ipv4_infos = socket.getaddrinfo(
+                        parts.hostname, port, socket.AF_INET, socket.SOCK_STREAM
+                    )
+                    if ipv4_infos:
+                        raw_sock = socket.create_connection(
+                            ipv4_infos[0][4], timeout=timeout_s
+                        )
+                        ctx = ssl.create_default_context()
+                        conn.sock = ctx.wrap_socket(
+                            raw_sock, server_hostname=parts.hostname
+                        )
+                except OSError:
+                    if getattr(conn, "sock", None) is not None:
+                        try:
+                            conn.sock.close()
+                        except OSError:
+                            pass
+                        conn.sock = None
         else:
             conn = http.client.HTTPConnection(parts.hostname, parts.port or 80, timeout=timeout_s)
         try:
@@ -618,33 +663,61 @@ class VoxCPMClient:
         text: str,
         *,
         reference_wav: bytes | None = None,
+        use_default_ref: bool = True,
         timeout_s: float | None = None,
         target_sample_rate: int | None = None,
     ) -> VoxCPMResult:
         """Synthesize Mandarin speech in memory and return a canonical PCM16 WAV result."""
-        req_url, body, headers = self._prepare_request(text, reference_wav)
+        if reference_wav == b"":
+            eff_ref: bytes | None = None
+        elif reference_wav is not None:
+            eff_ref = reference_wav
+        elif use_default_ref:
+            eff_ref = load_reference_wav_bytes(self.ref_audio_spec, base_dir=self.base_dir)
+        else:
+            eff_ref = None
+        req_url, body, headers = self._prepare_request(text, eff_ref)
         eff_timeout = max(1.0, float(timeout_s if timeout_s is not None else self.timeout_s))
         t0 = time.monotonic()
-        try:
-            if self.session is not None:
-                raw_wav, first_chunk_ms, usage = self._post_with_session(
-                    req_url, body, headers, eff_timeout, t0
-                )
-            elif self.opener is not None:
-                raw_wav, first_chunk_ms, usage = self._post_with_opener(
-                    req_url, body, headers, eff_timeout, t0
-                )
-            else:
-                raw_wav, first_chunk_ms, usage = self._post_with_http_client(
-                    req_url, body, headers, eff_timeout, t0
-                )
-        except VoxCPMError:
-            raise
-        except Exception as exc:
-            raise VoxCPMError(
-                redact_secret_text(f"VoxCPM2 request failed: {exc}", self.api_key),
-                code="request_failed",
-            ) from exc
+        raw_wav = b""
+        first_chunk_ms = 0.0
+        usage: dict[str, Any] = {}
+        for attempt in range(2):
+            try:
+                if self.session is not None:
+                    raw_wav, first_chunk_ms, usage = self._post_with_session(
+                        req_url, body, headers, eff_timeout, t0
+                    )
+                elif self.opener is not None:
+                    raw_wav, first_chunk_ms, usage = self._post_with_opener(
+                        req_url, body, headers, eff_timeout, t0
+                    )
+                else:
+                    raw_wav, first_chunk_ms, usage = self._post_with_http_client(
+                        req_url, body, headers, eff_timeout, t0
+                    )
+                break
+            except VoxCPMError:
+                raise
+            except (TimeoutError, ConnectionError, OSError) as exc:
+                remaining = (t0 + eff_timeout) - time.monotonic()
+                if attempt == 0 and remaining >= 1.0:
+                    logger.warning(
+                        "VoxCPM2 transient network error (%s); retrying once",
+                        redact_secret_text(exc, self.api_key),
+                    )
+                    if self.device_signer is not None and not self.api_key:
+                        req_url, body, headers = self._prepare_request(text, eff_ref)
+                    continue
+                raise VoxCPMError(
+                    redact_secret_text(f"VoxCPM2 request failed: {exc}", self.api_key),
+                    code="request_failed",
+                ) from exc
+            except Exception as exc:
+                raise VoxCPMError(
+                    redact_secret_text(f"VoxCPM2 request failed: {exc}", self.api_key),
+                    code="request_failed",
+                ) from exc
 
         try:
             pcm_bytes, sample_rate, channels, sampwidth = parse_wav_bytes(raw_wav)

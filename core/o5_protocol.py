@@ -21,23 +21,28 @@ from dataclasses import dataclass, field
 import inspect
 import json
 import math
+import socket
 import struct
 from typing import Any, AsyncIterator
 from contextlib import asynccontextmanager
 import logging
+from urllib.parse import urlsplit
 
 logger = logging.getLogger(__name__)
 
 DEFAULT_MODEL = "MiniCPM-o-5.5"
 DEFAULT_REALTIME_URL = "wss://api.modelbest.cn/v1/realtime"
-DEFAULT_VOICE = "builtin:ref_minicpm_signature_fix.wav"
+DEFAULT_VOICE = "builtin:zh-female-calm.wav"
 INPUT_SAMPLE_RATE = 16000
 OUTPUT_SAMPLE_RATE = 24000
 UNIT_INTERVAL_S = 1.0
 UNIT_BYTES_16K_PCM16 = INPUT_SAMPLE_RATE * 2  # 32000 bytes = 1 second mono S16
+UNIT_BYTES_16K_F32 = INPUT_SAMPLE_RATE * 4  # 64000 bytes = 1 second mono float32
 SILENT_UNIT_16K = b"\x00" * UNIT_BYTES_16K_PCM16
+SILENT_UNIT_16K_F32 = b"\x00" * UNIT_BYTES_16K_F32
 OUTPUT_CHUNK_SAMPLES_24K = 2400  # 100ms @ 24kHz
 OUTPUT_CHUNK_BYTES_24K = OUTPUT_CHUNK_SAMPLES_24K * 2  # 4800 bytes PCM16
+VALID_AUDIO_INPUT_FORMATS = frozenset({"f32le", "pcm16"})
 VALID_AUDIO_OUTPUT_FORMATS = frozenset({"auto", "f32le", "pcm16"})
 
 # Minimal valid 1x1 black JPEG placeholder (in-memory only, never written to disk).
@@ -105,22 +110,64 @@ def pad_audio_unit_16k(pcm: bytes | bytearray | None, unit_bytes: int = UNIT_BYT
     return raw + b"\x00" * (unit_bytes - len(raw))
 
 
+def normalize_audio_input_format(value: Any, default: str = "f32le") -> str:
+    """Normalize o5 audio input wire format ('f32le' | 'pcm16')."""
+    if value is None:
+        return default
+    text = str(value).strip().lower()
+    if not text:
+        return default
+    if "f32" in text or "float" in text:
+        return "f32le"
+    if text in ("pcm16", "s16le", "s16", "i16le", "i16", "int16", "pcm"):
+        return "pcm16"
+    return default
+
+
 def pcm16_to_float32(pcm16: bytes) -> bytes:
-    """Convert little-endian PCM16 bytes to little-endian float32 bytes using stdlib only."""
+    """Convert little-endian PCM16 bytes to finite little-endian float32 bytes."""
     if not pcm16:
         return b""
     count = len(pcm16) // 2
-    samples = struct.unpack(f"<{count}h", pcm16[: count * 2])
+    if count <= 0:
+        return b""
+    raw = pcm16[: count * 2]
+    try:
+        import numpy as np  # type: ignore
+
+        samples = np.frombuffer(raw, dtype="<i2").astype("<f4")
+        scaled = np.clip(samples / 32768.0, -1.0, 1.0)
+        return np.ascontiguousarray(scaled, dtype="<f4").tobytes()
+    except Exception:
+        pass
+    samples = struct.unpack(f"<{count}h", raw)
     scaled = [max(-1.0, min(1.0, s / 32768.0)) for s in samples]
     return struct.pack(f"<{len(scaled)}f", *scaled)
 
 
 def float32_to_pcm16(raw_f32: bytes) -> bytes:
-    """Convert little-endian float32 PCM [−1, 1] to little-endian PCM16 bytes."""
+    """Convert little-endian float32 PCM [-1, 1] to little-endian PCM16 bytes."""
     if not raw_f32:
         return b""
     count = len(raw_f32) // 4
-    vals = struct.unpack(f"<{count}f", raw_f32[: count * 4])
+    if count <= 0:
+        return b""
+    raw = raw_f32[: count * 4]
+    try:
+        import numpy as np  # type: ignore
+
+        vals = np.frombuffer(raw, dtype="<f4")
+        finite = np.nan_to_num(vals, nan=0.0, posinf=0.0, neginf=0.0)
+        clipped = np.clip(finite, -1.0, 1.0)
+        scaled = np.where(
+            clipped >= 1.0,
+            32767.0,
+            np.where(clipped <= -1.0, -32768.0, np.rint(clipped * 32767.0)),
+        )
+        return scaled.astype("<i2").tobytes()
+    except Exception:
+        pass
+    vals = struct.unpack(f"<{count}f", raw)
     out = array.array("h")
     for v in vals:
         if math.isnan(v) or math.isinf(v):
@@ -499,9 +546,11 @@ class O5ProtocolCodec:
         self,
         protocol_version: str = "5",
         audio_output_format: str = "auto",
+        audio_input_format: str = "f32le",
     ) -> None:
         self.protocol_version = normalize_protocol_version(protocol_version)
         self.audio_output_format = normalize_audio_output_format(audio_output_format)
+        self.audio_input_format = normalize_audio_input_format(audio_input_format, "f32le")
         self._detected_audio_format = ""
         self.state = "waiting"  # waiting | initializing | ready | closing | closed
         self.session_id: str | None = None
@@ -531,6 +580,7 @@ class O5ProtocolCodec:
         tools: list[dict[str, Any]] | None = None,
         generate_audio: bool = True,
         voice: str = DEFAULT_VOICE,
+        tts_prompt_audio_wav: bytes | bytearray | None = None,
         mode: str = O5_REALTIME_MODE,
         omni_mode: str = "video",
         input_mode: str = "fc_duplex",
@@ -541,11 +591,21 @@ class O5ProtocolCodec:
     ) -> dict[str, Any]:
         pv = normalize_protocol_version(protocol_version, self.protocol_version)
         voice_str = str(voice or DEFAULT_VOICE)
+        tts_ref_obj: dict[str, str] | None = None
+        if generate_audio and isinstance(tts_prompt_audio_wav, (bytes, bytearray)):
+            wav_raw = bytes(tts_prompt_audio_wav)
+            if len(wav_raw) >= 12 and wav_raw[:4] == b"RIFF" and wav_raw[8:12] == b"WAVE":
+                tts_ref_obj = {
+                    "source": "base64",
+                    "format": "wav",
+                    "data": base64.b64encode(wav_raw).decode("ascii"),
+                }
         config: dict[str, Any] = {
             "input_mode": str(input_mode or "fc_duplex"),
             "generate_audio": bool(generate_audio),
-            "tts_prompt_audio": voice_str,
         }
+        if tts_ref_obj is not None:
+            config["tts_prompt_audio"] = dict(tts_ref_obj)
         if config_extra:
             config.update(config_extra)
         payload: dict[str, Any] = {
@@ -553,11 +613,12 @@ class O5ProtocolCodec:
             "mode": normalize_o5_mode(mode),
             "omniMode": str(omni_mode or "video"),
             "voice": voice_str,
-            "tts_prompt_audio": voice_str,
             "protocolVersion": pv,
             "generate_audio": bool(generate_audio),
             "config": config,
         }
+        if tts_ref_obj is not None:
+            payload["tts_prompt_audio"] = dict(tts_ref_obj)
         if tools:
             payload["tools"] = list(tools)
         if init_payload:
@@ -574,12 +635,18 @@ class O5ProtocolCodec:
         sample_rate: int = INPUT_SAMPLE_RATE,
         max_slice_nums: int = 1,
         force_listen: bool = False,
+        input_format: str | None = None,
         extra: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        raw_audio = bytes(audio_pcm16 or b"")
-        if not raw_audio:
-            raw_audio = SILENT_UNIT_16K
-        b64_audio = base64.b64encode(raw_audio).decode("ascii")
+        raw_pcm = bytes(audio_pcm16 or b"")
+        in_fmt = normalize_audio_input_format(input_format, self.audio_input_format)
+        if not raw_pcm:
+            wire_audio = SILENT_UNIT_16K_F32 if in_fmt == "f32le" else SILENT_UNIT_16K
+        elif in_fmt == "f32le":
+            wire_audio = pcm16_to_float32(raw_pcm)
+        else:
+            wire_audio = raw_pcm
+        b64_audio = base64.b64encode(wire_audio).decode("ascii")
         inpt: dict[str, Any] = {
             "audio": b64_audio,
             "sample_rate": int(sample_rate),
@@ -887,19 +954,29 @@ def _pick_connect_kwargs(connect_fn: Any, headers: dict[str, str], timeout_s: fl
 
 
 def default_ws_connect(url: str, **kwargs: Any) -> Any:
-    """Connect with websockets 10-15 without importing websockets at module import time."""
+    """Connect with websockets 10-15, preferring IPv4 when reachable to avoid IPv6 stalls."""
     import websockets  # type: ignore
 
+    call_kw = dict(kwargs)
+    if "family" not in call_kw:
+        try:
+            parts = urlsplit(url)
+            host = parts.hostname or ""
+            if host and ":" not in host:
+                port = parts.port or (443 if parts.scheme.lower() == "wss" else 80)
+                if socket.getaddrinfo(host, port, socket.AF_INET, socket.SOCK_STREAM):
+                    call_kw["family"] = socket.AF_INET
+        except OSError:
+            pass
     try:
         ver_major = int(str(getattr(websockets, "__version__", "15")).split(".")[0])
     except Exception:
         ver_major = 15
     if ver_major >= 14:
-        return websockets.connect(url, **kwargs)
-    if "additional_headers" in kwargs:
-        kwargs = dict(kwargs)
-        kwargs["extra_headers"] = kwargs.pop("additional_headers")
-    return websockets.connect(url, **kwargs)
+        return websockets.connect(url, **call_kw)
+    if "additional_headers" in call_kw:
+        call_kw["extra_headers"] = call_kw.pop("additional_headers")
+    return websockets.connect(url, **call_kw)
 
 
 def _is_signature_mismatch_typeerror(exc: TypeError) -> bool:

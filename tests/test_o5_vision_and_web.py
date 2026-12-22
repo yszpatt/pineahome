@@ -171,7 +171,8 @@ class O5ConfigTests(unittest.TestCase):
         self.assertEqual(rt["omni_mode"], "video")
         self.assertEqual(rt["protocol_version"], "5")
         self.assertEqual(rt["audio_output_format"], "auto")
-        self.assertEqual(rt["voice"], "builtin:ref_minicpm_signature_fix.wav")
+        self.assertEqual(rt["voice"], "builtin:zh-female-calm.wav")
+        self.assertEqual(cfg["voice"]["tts_ref_audio"], "builtin:zh-female-calm.wav")
         self.assertEqual(rt["echo_mode"], "auto")
         self.assertEqual(rt["output_volume"], 0.65)
         self.assertFalse(rt["mic_gate_while_playing"])
@@ -304,7 +305,7 @@ class O5VisionClientTests(unittest.TestCase):
             base64.b64decode(input_msg["video_frames"][0]),
             b"\xff\xd8frame-bytes\xff\xd9",
         )
-        self.assertEqual(len(base64.b64decode(input_msg["audio"])), 32000)
+        self.assertEqual(len(base64.b64decode(input_msg["audio"])), 64000)
         closes = ws.of_type("session.close")
         self.assertEqual(len(closes), 1)
         self.assertEqual(closes[0]["reason"], "vision_done")
@@ -661,6 +662,7 @@ class O5WebAdminTests(unittest.TestCase):
                     "v-local-speaker",
                     "v-speaker-gain",
                     "v-guard-prompt-mode",
+                    "v-tts-ref-audio",
                     "v-voxcpm-fallback",
                     "v-audio-assets-dir",
                     "v-duplex-route",

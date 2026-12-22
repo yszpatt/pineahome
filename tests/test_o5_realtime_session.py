@@ -217,8 +217,8 @@ class O5RealtimeSessionTests(unittest.TestCase):
 
         first = ws.of_type("input.append")[0]["input"]
         self.assertEqual(first["sample_rate"], 16000)
-        self.assertEqual(len(base64.b64decode(first["audio"])), 32000)
-        self.assertEqual(base64.b64decode(first["audio"]), b"\x00" * 32000)
+        self.assertEqual(len(base64.b64decode(first["audio"])), 64000)
+        self.assertEqual(base64.b64decode(first["audio"]), b"\x00" * 64000)
         self.assertEqual(first["max_slice_nums"], 1)
 
         ws.push({"type": "response.output.delta", "kind": "text", "text": "已打开"})
@@ -548,6 +548,53 @@ class O5RealtimeSessionTests(unittest.TestCase):
         self.assertEqual(called2["connect"], 0)
         self.assertEqual(wake3.resume_calls, 1)
 
+    def test_failure_keeps_modal_open_sends_tts_ref_and_pushes_mic_db(self) -> None:
+        cfg = _make_cfg(idle_timeout_s=0.35)
+        store_fail = StateStore(cfg)
+        store_fail.update_voice(open=True, phase="connecting")
+
+        async def fail_connect(url, **kwargs):
+            raise RuntimeError("connect boom")
+
+        sess_fail = O5RealtimeSession(
+            cfg,
+            store=store_fail,
+            ws_connect=fail_connect,
+            audio_pipeline=MockAudio(),
+            manage_wake=False,
+        )
+        res = sess_fail.run()
+        self.assertEqual(res["outcome"], "failed")
+        vs_fail = store_fail.snapshot()["voice_status"]
+        self.assertTrue(vs_fail["open"])
+        self.assertEqual(vs_fail["phase"], "error")
+
+        # Ready session sends structured tts_prompt_audio object and wires audio.on_mic_level.
+        store_ok = StateStore(cfg)
+        ws = MockWS(_ready_responder)
+        audio = MockAudio()
+        audio.on_mic_level = None
+        sess_ok = O5RealtimeSession(
+            cfg,
+            store=store_ok,
+            ws_connect=MockConnector(ws),
+            audio_pipeline=audio,
+            manage_wake=False,
+            base_dir=APP_DIR,
+        )
+        sess_ok.start()
+        self.assertTrue(_wait_until(lambda: sess_ok.was_ready))
+        init = ws.of_type("session.init")[0]["payload"]
+        self.assertIsInstance(init.get("tts_prompt_audio"), dict)
+        self.assertEqual(init["tts_prompt_audio"]["source"], "base64")
+        self.assertEqual(init["tts_prompt_audio"]["format"], "wav")
+        self.assertEqual(init["config"]["tts_prompt_audio"], init["tts_prompt_audio"])
+        self.assertIsNotNone(audio.on_mic_level)
+        audio.on_mic_level(-22.4)
+        self.assertAlmostEqual(store_ok.snapshot()["voice_status"]["mic_db"], -22.4, places=1)
+        sess_ok.stop("user_stop")
+        self.assertTrue(_wait_until(lambda: not sess_ok.is_running))
+
 
 class ControllerVoiceFallbackTests(unittest.TestCase):
     class _FakeRealtimeSession:
@@ -587,6 +634,7 @@ class ControllerVoiceFallbackTests(unittest.TestCase):
         audio.play_tone.assert_called_once_with("start")
         audio.record_utterance.assert_called_once()
         snap = ctrl.store.snapshot()["voice_status"]
+        self.assertTrue(snap.get("open"))
         self.assertTrue(snap.get("degraded"))
         self.assertEqual(snap.get("mode"), "legacy")
         self.assertEqual(snap.get("phase"), "error")
@@ -626,6 +674,7 @@ class ControllerVoiceFallbackTests(unittest.TestCase):
         ctrl._run_voice_flow()
         audio.play_tone.assert_not_called()
         snap = ctrl.store.snapshot()["voice_status"]
+        self.assertTrue(snap.get("open"))
         self.assertEqual(snap.get("phase"), "error")
         self.assertIn("auth denied", snap.get("error", ""))
         self.assertGreaterEqual(wake.resume_calls, 1)

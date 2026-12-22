@@ -104,34 +104,51 @@ fi
 
 # 2. 合并 SSH 只读检查: amixer / /dev/snd 占用 / 工具路径 / 远端音频
 ssh_out=""
-if ssh_out="$(ssh "${SSH_OPTS[@]}" "$TARGET_HOST" \
-  "echo --AMIXER--;
+if ssh_out="$(ssh "${SSH_OPTS[@]}" "$TARGET_HOST" "bash -s -- '${REMOTE_DIR}'" <<'SH' 2>/dev/null
+remote_dir="$1"
+echo --AMIXER--
 for ctrl in 'DAC MUTE' 'TX LEFT DIG GAIN' 'TX RIGHT DIG GAIN' 'ADC MUTE' 'RX LEFT DIG GAIN' 'RX RIGHT DIG GAIN'; do
-  val=\$(amixer sget \"\$ctrl\" 2>/dev/null | grep -oE 'Mono:.*' | head -n 1 || echo 'N/A')
-  echo \"\$ctrl => \$val\"
+  val="$(amixer sget "$ctrl" 2>/dev/null | grep -oE 'Mono:.*' | head -n 1 || echo 'N/A')"
+  echo "$ctrl => $val"
 done
-echo --SND--;
-for dev in /dev/snd/pcmC0D0c /dev/snd/pcmC0D1p; do
-  if [ -e \"\$dev\" ]; then
-    holders=''
-    for fd in /proc/[0-9]*/fd/*; do
-      target=\$(readlink \"\$fd\" 2>/dev/null || true)
-      if [ \"\$target\" = \"\$dev\" ]; then
-        pid=\$(echo \"\$fd\" | cut -d/ -f3)
-        name=\$(cat \"/proc/\$pid/comm\" 2>/dev/null || echo '?')
-        holders=\"\${holders}\${pid}(\${name}),\"
-      fi
-    done
-    echo \"\$dev => \${holders:-FREE}\"
-  else
-    echo \"\$dev => MISSING\"
-  fi
-done
-echo --BINS--;
-echo \"aplay=\$(command -v aplay || echo MISSING)\"
+echo --SND--
+python3 - <<'PY_SND'
+import os
+targets = ["/dev/snd/pcmC0D0c", "/dev/snd/pcmC0D1p"]
+found = {t: [] for t in targets}
+for pid in os.listdir("/proc"):
+    if not pid.isdigit():
+        continue
+    fd_dir = f"/proc/{pid}/fd"
+    try:
+        fds = os.listdir(fd_dir)
+    except OSError:
+        continue
+    for fd in fds:
+        try:
+            tgt = os.readlink(f"{fd_dir}/{fd}")
+        except OSError:
+            continue
+        if tgt in found:
+            try:
+                comm = open(f"/proc/{pid}/comm", "r", encoding="utf-8", errors="replace").read().strip()
+            except OSError:
+                comm = "?"
+            found[tgt].append(f"{pid}({comm})")
+            break
+for t in targets:
+    if not os.path.exists(t):
+        print(f"{t} => MISSING")
+    else:
+        print(f"{t} => " + (",".join(found[t]) if found[t] else "FREE"))
+PY_SND
+echo --BINS--
+echo "aplay=$(command -v aplay || echo MISSING)"
 if [ -x /maixapp/modelbest/current/apps/map_omni_cam2/o5-hwref-capture ]; then echo 'hwref=OK'; else echo 'hwref=MISSING'; fi
-echo --REMOTE_WAV--;
-ls -1 '${REMOTE_DIR}/assets/audio/'*.wav 2>/dev/null | wc -l" 2>/dev/null)"; then
+echo --REMOTE_WAV--
+ls -1 "${remote_dir}/assets/audio/"*.wav 2>/dev/null | wc -l
+SH
+)"; then
   dac_mute="$(printf '%s\n' "$ssh_out" | awk '/^DAC MUTE =>/ { print; exit }')"
   tx_l="$(printf '%s\n' "$ssh_out" | awk '/^TX LEFT DIG GAIN =>/ { print; exit }')"
   tx_r="$(printf '%s\n' "$ssh_out" | awk '/^TX RIGHT DIG GAIN =>/ { print; exit }')"
@@ -167,96 +184,189 @@ fi
 
 # 4. 可选云端探针 (--with-cloud)：经 devsig 仅查模型列表与 VoxCPM2 内存 SSE 首包
 if [[ "$WITH_CLOUD" -eq 1 ]]; then
-  cloud_out="$(ssh "${SSH_OPTS[@]}" "$TARGET_HOST" "python3 - <<'PY'
-import base64, json, struct, sys, time
+  cloud_out="$(ssh "${SSH_OPTS[@]}" "$TARGET_HOST" "python3 -" <<'PY' 2>/dev/null || echo '{"ok":false,"error":"ssh_cloud_probe_failed"}'
+import base64, http.client, json, re, socket, ssl, struct, sys, time
 from pathlib import Path
-from urllib.request import Request, build_opener, HTTPRedirectHandler
 
-class _NoRedirect(HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        raise RuntimeError(f'redirect refused ({code})')
+def redact(text):
+    msg = str(text or '')
+    msg = re.sub(r'(?i)\bBearer\s+[A-Za-z0-9._~+/=-]+', 'Bearer ***', msg)
+    msg = re.sub(r'\bsk-[A-Za-z0-9._-]{4,}', 'sk-***', msg)
+    msg = re.sub(r'(?i)\b(Signature(?:-Input)?\s*[=:]\s*)[^\s,;]+', r'\1***', msg)
+    return msg[:160]
 
-app_dir = None
-for cand in (
-    Path('/maixapp/modelbest/current/apps/map_voxcpm_cam2'),
-    Path('/maixapp/modelbest/current/apps/map_omni_cam2'),
-    Path('/maixapp/modelbest/current/apps/map_vision_cam2'),
-):
-    if (cand / 'map_demos' / 'config.py').is_file():
-        app_dir = cand
-        break
-if app_dir is None:
-    print(json.dumps({'ok': False, 'error': 'map_demos not found'}))
-    raise SystemExit(0)
-sys.path.insert(0, str(app_dir))
-from map_demos import config as md_cfg, devsig
+def open_https_ipv4(host, port, timeout_s):
+    conn = http.client.HTTPSConnection(host, port, timeout=timeout_s)
+    try:
+        infos = socket.getaddrinfo(host, port, socket.AF_INET, socket.SOCK_STREAM)
+        if infos:
+            sock = socket.create_connection(infos[0][4], timeout=timeout_s)
+            conn.sock = ssl.create_default_context().wrap_socket(sock, server_hostname=host)
+    except OSError:
+        if getattr(conn, 'sock', None) is not None:
+            try:
+                conn.sock.close()
+            except OSError:
+                pass
+            conn.sock = None
+    return conn
 
-creds = md_cfg.credentials()
-opener = build_opener(_NoRedirect)
-out = {'ok': True}
-
-t0 = time.monotonic()
-signed_m = devsig.build(creds.signer, 'GET', 'https://api.modelbest.cn/v1/models', api_key=creds.api_key)
-req_m = Request(signed_m.url, method='GET', headers=dict(signed_m.headers))
-with opener.open(req_m, timeout=10) as resp:
-    data = json.loads(resp.read().decode('utf-8'))
-ids = [m.get('id') for m in (data.get('data') or []) if isinstance(m, dict)]
-out['models_ms'] = round((time.monotonic() - t0) * 1000.0, 1)
-out['has_o55'] = 'MiniCPM-o-5.5' in ids
-out['has_voxcpm2'] = 'VoxCPM2' in ids
-
-t1 = time.monotonic()
-payload = {'model': 'VoxCPM2', 'input': '你好', 'response_format': 'wav'}
-signed_s = devsig.build(creds.signer, 'POST', 'https://api.modelbest.cn/v1/audio/speech', payload=payload, api_key=creds.api_key)
-hdrs = dict(signed_s.headers)
-hdrs['Accept'] = 'text/event-stream'
-hdrs['Connection'] = 'close'
-req_s = Request(signed_s.url, data=signed_s.body, method='POST', headers=hdrs)
-buf = bytearray()
-first_ms = 0.0
-done = False
-max_buf_bytes = 4 * 1024 * 1024
-max_line_bytes = 1024 * 1024
-deadline = t1 + 15.0
-with opener.open(req_s, timeout=15) as resp:
-    while True:
-        if time.monotonic() >= deadline:
+try:
+    app_dir = None
+    for cand in (
+        Path('/maixapp/modelbest/current/apps/map_voxcpm_cam2'),
+        Path('/maixapp/modelbest/current/apps/map_omni_cam2'),
+        Path('/maixapp/modelbest/current/apps/map_vision_cam2'),
+    ):
+        if (cand / 'map_demos' / 'config.py').is_file():
+            app_dir = cand
             break
-        raw = resp.readline(max_line_bytes + 1)
-        if not raw:
+    if app_dir is None:
+        print(json.dumps({'ok': False, 'error': 'map_demos not found'}))
+        raise SystemExit(0)
+    sys.path.insert(0, str(app_dir))
+    from map_demos import config as md_cfg, devsig
+
+    creds = md_cfg.credentials()
+    out = {'ok': True}
+    host = 'api.modelbest.cn'
+
+    # 1) GET /v1/models (IPv4 preferred, 1 transient retry)
+    data = None
+    for attempt in range(2):
+        conn = None
+        try:
+            t0 = time.monotonic()
+            signed_m = devsig.build(creds.signer, 'GET', f'https://{host}/v1/models', api_key=creds.api_key)
+            hdrs_m = dict(signed_m.headers)
+            hdrs_m['Connection'] = 'close'
+            conn = open_https_ipv4(host, 443, 10)
+            conn.request('GET', '/v1/models', headers=hdrs_m)
+            resp = conn.getresponse()
+            if resp.status >= 400:
+                raise RuntimeError(f'models HTTP {resp.status}')
+            data = json.loads(resp.read().decode('utf-8'))
+            out['models_ms'] = round((time.monotonic() - t0) * 1000.0, 1)
             break
-        if len(raw) > max_line_bytes:
-            out['ok'] = False
-            out['error'] = 'sse_line_too_long'
+        except (TimeoutError, ConnectionError, OSError):
+            if attempt == 0:
+                continue
+            raise
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+    ids = [m.get('id') for m in ((data or {}).get('data') or []) if isinstance(m, dict)]
+    out['has_o55'] = 'MiniCPM-o-5.5' in ids
+    out['has_voxcpm2'] = 'VoxCPM2' in ids
+
+    # Optional fixed reference voice check
+    ref_uri = ''
+    for ref_cand in (
+        Path('/maixapp/apps/pinea_home/assets/voice/zh-female-calm.wav'),
+        Path('/maixapp/modelbest/current/apps/map_omni_cam2/assets/zh-female-calm.wav'),
+    ):
+        try:
+            if ref_cand.is_file():
+                ref_bytes = ref_cand.read_bytes()
+                if len(ref_bytes) >= 12 and ref_bytes[:4] == b'RIFF' and ref_bytes[8:12] == b'WAVE':
+                    ref_uri = 'data:audio/wav;base64,' + base64.b64encode(ref_bytes).decode('ascii')
+                    break
+        except OSError:
+            pass
+    out['ref_audio_used'] = bool(ref_uri)
+
+    # 2) POST /v1/audio/speech (in-memory SSE, zero playback, IPv4 preferred, 1 retry)
+    payload = {'model': 'VoxCPM2', 'input': '你好', 'response_format': 'wav'}
+    if ref_uri:
+        payload['ref_audio'] = ref_uri
+    buf = bytearray()
+    first_ms = 0.0
+    done = False
+    t1 = time.monotonic()
+    max_buf_bytes = 4 * 1024 * 1024
+    max_line_bytes = 1024 * 1024
+    for attempt in range(2):
+        conn = None
+        buf = bytearray()
+        first_ms = 0.0
+        done = False
+        t1 = time.monotonic()
+        deadline = t1 + 15.0
+        try:
+            signed_s = devsig.build(creds.signer, 'POST', f'https://{host}/v1/audio/speech', payload=payload, api_key=creds.api_key)
+            hdrs = dict(signed_s.headers)
+            hdrs['Accept'] = 'text/event-stream'
+            hdrs['Connection'] = 'close'
+            conn = open_https_ipv4(host, 443, 15)
+            conn.request('POST', '/v1/audio/speech', body=signed_s.body, headers=hdrs)
+            resp = conn.getresponse()
+            if resp.status in (301, 302, 303, 307, 308):
+                raise RuntimeError(f'redirect refused ({resp.status})')
+            if resp.status >= 400:
+                raise RuntimeError(f'voxcpm HTTP {resp.status}')
+            while True:
+                if time.monotonic() >= deadline:
+                    break
+                raw = resp.readline(max_line_bytes + 1)
+                if not raw:
+                    break
+                if len(raw) > max_line_bytes:
+                    out['ok'] = False
+                    out['error'] = 'sse_line_too_long'
+                    break
+                line = raw.decode('utf-8', errors='replace').strip()
+                if not line.startswith('data:'):
+                    continue
+                s = line[5:].strip()
+                if not s:
+                    continue
+                if s == '[DONE]':
+                    done = True
+                    break
+                ev = json.loads(s)
+                etype = ev.get('type')
+                if etype == 'speech.audio.done':
+                    done = True
+                    break
+                if etype == 'speech.audio.delta':
+                    chunk = base64.b64decode(ev.get('audio') or ev.get('delta') or '', validate=True)
+                    if not buf and chunk:
+                        first_ms = round((time.monotonic() - t1) * 1000.0, 1)
+                    if len(buf) + len(chunk) > max_buf_bytes:
+                        out['ok'] = False
+                        out['error'] = 'sse_buffer_exceeded'
+                        break
+                    buf.extend(chunk)
+                elif etype == 'error':
+                    out['ok'] = False
+                    out['error'] = 'voxcpm_server_error'
+                    break
             break
-        line = raw.decode('utf-8', errors='replace').strip()
-        if not line.startswith('data:'):
-            continue
-        s = line[5:].strip()
-        if not s:
-            continue
-        ev = json.loads(s)
-        if ev.get('type') == 'speech.audio.done':
-            done = True
-            break
-        if ev.get('type') == 'speech.audio.delta':
-            chunk = base64.b64decode(ev.get('audio') or ev.get('delta') or '', validate=True)
-            if not buf and chunk:
-                first_ms = round((time.monotonic() - t1) * 1000.0, 1)
-            if len(buf) + len(chunk) > max_buf_bytes:
-                out['ok'] = False
-                out['error'] = 'sse_buffer_exceeded'
-                break
-            buf.extend(chunk)
-out['voxcpm_done'] = done
-out['voxcpm_first_ms'] = first_ms
-out['voxcpm_total_ms'] = round((time.monotonic() - t1) * 1000.0, 1)
-out['voxcpm_bytes'] = len(buf)
-if len(buf) >= 44 and buf[:4] == b'RIFF' and buf[8:12] == b'WAVE':
-    out['voxcpm_rate'] = struct.unpack_from('<I', buf, 24)[0]
-    out['voxcpm_stream_hdr'] = (struct.unpack_from('<I', buf, 40)[0] == 0xFFFFFFFF)
-print(json.dumps(out))
-PY" 2>/dev/null || echo '{"ok":false,"error":"ssh_cloud_probe_failed"}')"
+        except (TimeoutError, ConnectionError, OSError):
+            if attempt == 0:
+                continue
+            raise
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+    out['voxcpm_done'] = done
+    out['voxcpm_first_ms'] = first_ms
+    out['voxcpm_total_ms'] = round((time.monotonic() - t1) * 1000.0, 1)
+    out['voxcpm_bytes'] = len(buf)
+    if len(buf) >= 44 and buf[:4] == b'RIFF' and buf[8:12] == b'WAVE':
+        out['voxcpm_rate'] = struct.unpack_from('<I', buf, 24)[0]
+        out['voxcpm_stream_hdr'] = (struct.unpack_from('<I', buf, 40)[0] == 0xFFFFFFFF)
+    print(json.dumps(out))
+except Exception as exc:
+    print(json.dumps({'ok': False, 'error': type(exc).__name__ + ': ' + redact(exc)}))
+PY
+)"
   if python3 -c 'import json,sys; d=json.loads(sys.argv[1]); raise SystemExit(0 if d.get("ok") and d.get("has_o55") and d.get("has_voxcpm2") and d.get("voxcpm_done") else 1)' "$cloud_out" 2>/dev/null; then
     add_result PASS "云端 o5.5 + VoxCPM2" "$cloud_out"
   else
