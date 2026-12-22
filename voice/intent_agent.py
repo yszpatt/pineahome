@@ -10,6 +10,7 @@ import requests
 from core.modelbest_auth import load_modelbest_signer, post_chat_completions
 from core.state_store import StateStore
 from ha.tools import HAToolExecutor, TOOL_SCHEMAS
+from vision.vlm_client import is_cloud_upload_allowed
 
 logger = logging.getLogger(__name__)
 
@@ -36,18 +37,36 @@ class VoiceIntentAgent:
         vision_pipeline: Any = None,
         session: requests.Session | None = None,
         device_signer: Any = None,
+        event_store: Any = None,
+        vlm_client: Any = None,
+        ws_connect: Any = None,
+        scene_trigger: Any = None,
     ) -> None:
         self.cfg = cfg
         self.tools = ha_tools
+        self.scene_trigger = scene_trigger
         self.store = state_store
         self.vision = vision_pipeline
+        self.event_store = event_store
+        self.vlm_client = vlm_client
         self.session = session or requests.Session()
+        self._ws_connect = ws_connect
+        if self._ws_connect is None and vlm_client is not None:
+            self._ws_connect = getattr(vlm_client, "realtime_connect_fn", None)
+        self._last_o5_error = ""
 
         ai_cfg = cfg.get("ai", {})
+        self.protocol = str(
+            ai_cfg.get("protocol", "o5_realtime") or "o5_realtime"
+        ).strip().lower()
+        self.realtime_url = str(ai_cfg.get("realtime_url", "") or "").strip()
         self.api_base = str(ai_cfg.get("api_base", "")).strip().rstrip("/")
         self.api_key = str(ai_cfg.get("api_key", "")).strip()
         self.auth_mode = str(ai_cfg.get("auth_mode", "")).strip()
         self.model = str(ai_cfg.get("model", "MiniCPM-V-4.7-35B-A3B")).strip()
+        self.fallback_http_model = str(
+            ai_cfg.get("fallback_http_model", "MiniCPM-V-4.7-35B-A3B") or ""
+        ).strip()
         self.timeout_s = max(2.0, float(ai_cfg.get("timeout_s", 12.0)))
 
         self.device_signer = device_signer
@@ -61,10 +80,17 @@ class VoiceIntentAgent:
         """Hot-reload AI credentials, model, and device/scene voice aliases."""
         self.cfg = cfg
         ai_cfg = cfg.get("ai", {})
+        self.protocol = str(
+            ai_cfg.get("protocol", "o5_realtime") or "o5_realtime"
+        ).strip().lower()
+        self.realtime_url = str(ai_cfg.get("realtime_url", "") or "").strip()
         self.api_base = str(ai_cfg.get("api_base", "")).strip().rstrip("/")
         self.api_key = str(ai_cfg.get("api_key", "")).strip()
         self.auth_mode = str(ai_cfg.get("auth_mode", "")).strip()
         self.model = str(ai_cfg.get("model", "MiniCPM-V-4.7-35B-A3B")).strip()
+        self.fallback_http_model = str(
+            ai_cfg.get("fallback_http_model", "MiniCPM-V-4.7-35B-A3B") or ""
+        ).strip()
         self.timeout_s = max(2.0, float(ai_cfg.get("timeout_s", 12.0)))
         if self.api_key:
             self.device_signer = None
@@ -76,9 +102,36 @@ class VoiceIntentAgent:
         self._device_aliases = self._build_device_aliases()
         self._scene_aliases = self._build_scene_aliases()
 
+    def set_ws_connect(self, connect_fn: Any) -> None:
+        self._ws_connect = connect_fn
+
+    def _resolve_ws_connect(self) -> Any:
+        if self._ws_connect is not None:
+            return self._ws_connect
+        if self.vlm_client is not None:
+            fn = getattr(self.vlm_client, "realtime_connect_fn", None)
+            if fn is not None:
+                self._ws_connect = fn
+                return fn
+        return None
+
+    def _safe_http_model(self) -> str:
+        """Return a chat-completions model id; never send a realtime model to HTTP."""
+        cand = self.fallback_http_model if self.protocol == "o5_realtime" else self.model
+        text = str(cand or "").strip()
+        low = text.lower()
+        if (
+            not text
+            or low in ("minicpm-o-5.0", "minicpm-o5-realtime")
+            or low.endswith("-realtime")
+        ):
+            return ""
+        return text
+
     @property
     def llm_configured(self) -> bool:
-        return bool(self.api_base and (self.api_key or self.device_signer is not None))
+        endpoint_ok = bool((self.realtime_url or self.api_base) if self.protocol == "o5_realtime" else self.api_base)
+        return bool(endpoint_ok and (self.api_key or self.device_signer is not None))
 
     def _build_device_aliases(self) -> list[tuple[str, dict[str, Any]]]:
         pairs: list[tuple[str, dict[str, Any]]] = []
@@ -164,8 +217,13 @@ class VoiceIntentAgent:
         # 4. Scenes
         for alias, sc in self._scene_aliases:
             if alias in text:
-                res = self.tools.execute("ha_trigger_scene", {"scene_id": sc["id"]})
+                if callable(self.scene_trigger):
+                    res = self.scene_trigger(sc["id"], "voice")
+                else:
+                    res = self.tools.execute("ha_trigger_scene", {"scene_id": sc["id"], "source": "voice"})
                 if res.get("ok"):
+                    if res.get("warnings") and res.get("message"):
+                        return IntentResult(handled=True, reply=str(res["message"]), mode="rule")
                     return IntentResult(handled=True, reply=f"已为您切换到{sc['name']}", mode="rule")
                 return IntentResult(
                     handled=True,
@@ -308,43 +366,128 @@ class VoiceIntentAgent:
         scenes_ctx = [{"id": s["id"], "name": s["name"]} for s in self.cfg.get("scenes", [])]
 
         user_content: Any = query
+        frames: list[bytes] = []
+        arming_mode = str(
+            (snap.get("vision_status") or {}).get("arming_mode")
+            or (self.cfg.get("vision", {}).get("monitor", {}) or {}).get("arming_mode", "home")
+            or "home"
+        ).strip().lower()
+        image_policy_note = ""
         if (
             self.vision is not None
             and not snap["privacy_mode"]
             and any(k in query for k in VISUAL_KEYWORDS)
         ):
-            jpeg = self.vision.capture_jpeg_bytes()
-            if jpeg:
-                b64 = base64.b64encode(jpeg).decode("ascii")
-                user_content = [
-                    {"type": "text", "text": query},
-                    {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}},
-                ]
+            policy_url = (
+                getattr(self.vlm_client, "policy_url", "")
+                if self.vlm_client is not None
+                else ""
+            ) or self.api_base
+            allowed, block_reason = is_cloud_upload_allowed(
+                policy_url, self.cfg, arming_mode, "qa"
+            )
+            budget_ok = True
+            if allowed and self.vlm_client is not None:
+                try:
+                    consumer = getattr(self.vlm_client, "try_consume_budget", None)
+                    if callable(consumer):
+                        budget_ok = bool(consumer(priority=0))
+                    else:
+                        budget_ok = bool(self.vlm_client._consume_budget(priority=0))
+                except Exception:
+                    # Fail-closed: any budget check error forbids attaching camera pixels.
+                    budget_ok = False
+            if not allowed or not budget_ok:
+                image_policy_note = (
+                    "\n当前出网策略或预算限制已禁止上传摄像头图像，请仅依据文字状态与近期事件回答，不要猜测画面。"
+                )
+            else:
+                jpeg = self.vision.capture_jpeg_bytes()
+                if jpeg:
+                    jpeg_bytes = bytes(jpeg)
+                    frames.append(jpeg_bytes)
+                    b64 = base64.b64encode(jpeg_bytes).decode("ascii")
+                    user_content = [
+                        {"type": "text", "text": query},
+                        {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}},
+                    ]
 
+        timeline_lines: list[str] = []
+        if self.event_store is not None:
+            try:
+                timeline_lines = self.event_store.recent_text_timeline(limit=6, max_age_s=1800.0)
+            except Exception:
+                timeline_lines = []
+        timeline_text = ""
+        if timeline_lines:
+            timeline_text = "\n近期视觉事件时间线:\n" + "\n".join(timeline_lines)
+
+        system_text = (
+            "你是客厅桌面智能家居中控助手 PineaHome。请优先通过工具调用控制设备或查询状态，"
+            "并用简洁友好的中文回复（不超过40字）。\n"
+            f"房间与设备列表: {json.dumps(rooms_ctx, ensure_ascii=False)}\n"
+            f"可用场景: {json.dumps(scenes_ctx, ensure_ascii=False)}"
+            f"{timeline_text}{image_policy_note}"
+        )
         messages: list[dict[str, Any]] = [
-            {
-                "role": "system",
-                "content": (
-                    "你是客厅桌面智能家居中控助手 PineaHome。请优先通过工具调用控制设备或查询状态，"
-                    "并用简洁友好的中文回复（不超过40字）。\n"
-                    f"房间与设备列表: {json.dumps(rooms_ctx, ensure_ascii=False)}\n"
-                    f"可用场景: {json.dumps(scenes_ctx, ensure_ascii=False)}"
-                ),
-            },
+            {"role": "system", "content": system_text},
             {"role": "user", "content": user_content},
         ]
 
         executed_actions: list[dict[str, Any]] = []
+        if self.protocol == "o5_realtime":
+            o5_res = self._run_o5_short_intent(query, frames, system_text)
+            if o5_res is not None:
+                return o5_res
+            http_model = self._safe_http_model()
+            if not self.api_base or not (self.api_key or self.device_signer is not None) or not http_model:
+                logger.warning(
+                    "o5 short QA failed and HTTP fallback is unavailable (api_base=%s fallback_http_model=%r)",
+                    bool(self.api_base),
+                    http_model,
+                )
+                return IntentResult(
+                    handled=False,
+                    reply="云端对话暂时不可用：o5 实时问答失败，且未配置可用的兼容 HTTP 回退模型 (ai.fallback_http_model)",
+                    mode="error",
+                    actions=executed_actions,
+                )
+        else:
+            http_model = self._safe_http_model()
+            if not http_model:
+                return IntentResult(
+                    handled=False,
+                    reply="云端对话暂时不可用：当前模型不能用于 /chat/completions，请配置兼容 HTTP 模型",
+                    mode="error",
+                    actions=executed_actions,
+                )
+        ai_cfg = self.cfg.get("ai", {}) if isinstance(self.cfg, dict) else {}
+        caps = ai_cfg.get("capabilities") if isinstance(ai_cfg, dict) else {}
+        if not isinstance(caps, dict):
+            caps = {}
+        cap_max_tokens = max(1, int(caps.get("max_tokens", 350) or 350))
+        cap_tokens_field = str(caps.get("max_tokens_field", "max_tokens") or "max_tokens").strip()
+        if cap_tokens_field not in ("max_tokens", "max_completion_tokens"):
+            cap_tokens_field = "max_tokens"
+        cap_temp_raw = caps.get("temperature", 0.2)
+        if cap_temp_raw is None or (isinstance(cap_temp_raw, str) and cap_temp_raw.strip() == ""):
+            cap_temperature: float | None = None
+        else:
+            try:
+                cap_temperature = float(cap_temp_raw)
+            except (TypeError, ValueError):
+                cap_temperature = 0.2
 
         try:
             for _ in range(3):
-                payload = {
-                    "model": self.model,
+                payload: dict[str, Any] = {
+                    "model": http_model,
                     "messages": messages,
                     "tools": TOOL_SCHEMAS,
-                    "temperature": 0.2,
-                    "max_tokens": 300,
                 }
+                payload[cap_tokens_field] = cap_max_tokens
+                if cap_temperature is not None:
+                    payload["temperature"] = cap_temperature
                 resp = post_chat_completions(
                     self.session,
                     api_base=self.api_base,
@@ -400,3 +543,41 @@ class VoiceIntentAgent:
                 mode="error",
                 actions=executed_actions,
             )
+
+    def _run_o5_short_intent(
+        self,
+        query: str,
+        frames: list[bytes],
+        system_prompt: str,
+    ) -> IntentResult | None:
+        """Run a short generate_audio=false o5 WS session for voice/vision QA."""
+        try:
+            from voice.o5_realtime_session import O5OneShotVisionClient
+
+            def _privacy_guard() -> bool:
+                try:
+                    return bool(self.store.snapshot().get("privacy_mode", False))
+                except Exception:
+                    return True
+
+            client = O5OneShotVisionClient(
+                self.cfg,
+                device_signer=self.device_signer,
+                connect_fn=self._resolve_ws_connect(),
+                privacy_guard=_privacy_guard,
+            )
+            res = client.run(
+                query,
+                frames,
+                system_prompt=system_prompt,
+                timeout_s=self.timeout_s,
+                generate_audio=False,
+            )
+            text = str(res.get("text", "") or "").strip()
+            if not text:
+                raise RuntimeError("o5 短会话未返回文本")
+            return IntentResult(handled=True, reply=text, mode="llm")
+        except Exception as exc:
+            self._last_o5_error = str(exc)
+            logger.warning("o5 short QA failed (%s)", exc)
+            return None

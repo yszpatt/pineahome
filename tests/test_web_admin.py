@@ -18,7 +18,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from config import APP_DIR, SECRET_MASK_SENTINEL, load_config, save_local_config
 from main import PineaHomeController
+from voice.intent_agent import IntentResult
 from web.server import WebAdminServer
+
+from PIL import Image
 
 
 class _FakeResp:
@@ -37,6 +40,7 @@ class _FakeResp:
 class _FakeDiagSession:
     def __init__(self) -> None:
         self.calls: list[tuple[str, str]] = []
+        self.post_calls: list[dict] = []
 
     def get(self, url: str, headers=None, timeout=None) -> _FakeResp:
         self.calls.append(("GET", url))
@@ -46,6 +50,7 @@ class _FakeDiagSession:
 
     def post(self, url: str, headers=None, files=None, data=None, json=None, timeout=None, allow_redirects=None) -> _FakeResp:
         self.calls.append(("POST", url))
+        self.post_calls.append({"url": url, "json": json, "data": data})
         if "/audio/transcriptions" in url:
             return _FakeResp({"text": ""})
         if "/chat/completions" in url:
@@ -61,9 +66,11 @@ def _http_call(
 ) -> tuple[int, dict[str, str], bytes]:
     raw_body = json.dumps(body).encode("utf-8") if body is not None else None
     req = Request(url, data=raw_body, method=method)
-    if raw_body is not None:
+    provided_headers = headers or {}
+    has_ctype = any(k.lower() == "content-type" for k in provided_headers)
+    if raw_body is not None and not has_ctype:
         req.add_header("Content-Type", "application/json")
-    for k, v in (headers or {}).items():
+    for k, v in provided_headers.items():
         req.add_header(k, v)
     try:
         with urlopen(req, timeout=5) as resp:
@@ -351,6 +358,7 @@ class WebAdminTests(unittest.TestCase):
                         "protected_entities": ["switch.cuco_cn_845634950_v3"],
                     },
                     "ai": {
+                        "protocol": "chat_completions",
                         "api_base": "https://api.modelbest.cn/v1",
                         "api_key": "ai-diag-key-888",
                     },
@@ -395,6 +403,309 @@ class WebAdminTests(unittest.TestCase):
                 self.assertEqual(st_tts, 403)
             finally:
                 srv.stop()
+
+    def test_vision_apis_events_arm_ask_snapshot_gate_and_probe(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self._make_temp_cfg_dir(
+                tmp,
+                {
+                    "ai": {
+                        "protocol": "chat_completions",
+                        "api_base": "https://api.example.com/v1",
+                        "api_key": "ai-vision-key-777",
+                    },
+                    "home_assistant": {"token": "ha-vision-tok-555"},
+                },
+            )
+            cfg = load_config(root, picoclaw_dir=None, modelbest_dir=None)
+            ctrl = PineaHomeController(cfg, base_dir=root)
+            fake_sess = _FakeDiagSession()
+            srv = WebAdminServer(
+                ctrl,
+                base_dir=root,
+                host="127.0.0.1",
+                port=0,
+                picoclaw_dir=None,
+                modelbest_dir=None,
+                diag_session=fake_sess,
+            )
+            port = srv.start()
+            base = f"http://127.0.0.1:{port}"
+            try:
+                # No web.auth_token configured -> media snapshot must be blocked (403).
+                st_snap, _, snap_raw = _http_call(f"{base}/api/vision/snapshot")
+                self.assertEqual(st_snap, 403)
+                self.assertIn("auth_token", snap_raw.decode("utf-8"))
+
+                # Vision context endpoint
+                st_ctx, _, ctx_raw = _http_call(f"{base}/api/vision/context")
+                self.assertEqual(st_ctx, 200)
+                ctx = json.loads(ctx_raw.decode("utf-8"))
+                self.assertTrue(ctx["ok"])
+                self.assertEqual(ctx["arming_mode"], "home")
+                self.assertIn("motion_score", ctx)
+                self.assertIn("frame_ring", ctx)
+                self.assertIn("budget_remaining", ctx)
+                self.assertIn("rules", ctx)
+                self.assertTrue(ctx["privacy"]["require_web_auth_for_media"])
+
+                # Events pagination and filtering
+                now = 1_700_000_000.0
+                ctrl.event_store.record_event(
+                    "rule_trigger", "pet_on_sofa", "warning", "宠物上沙发", "猫在沙发", ts=now
+                )
+                ctrl.event_store.record_event(
+                    "rule_trigger", "welcome_home", "info", "迎宾联动", "有人回家", ts=now + 10
+                )
+                ctrl.event_store.record_event(
+                    "rule_trigger", "pet_on_sofa", "warning", "宠物再次上沙发", "狗在沙发", ts=now + 20
+                )
+                st_ev, _, ev_raw = _http_call(f"{base}/api/vision/events?limit=2&offset=0")
+                self.assertEqual(st_ev, 200)
+                ev_json = json.loads(ev_raw.decode("utf-8"))
+                self.assertEqual(ev_json["count"], 2)
+                self.assertEqual(ev_json["events"][0]["title"], "宠物再次上沙发")
+                st_ev2, _, ev2_raw = _http_call(f"{base}/api/vision/events?severity=info")
+                self.assertEqual(st_ev2, 200)
+                self.assertEqual(json.loads(ev2_raw.decode("utf-8"))["count"], 1)
+                st_ev3, _, ev3_raw = _http_call(f"{base}/api/vision/events?rule_id=pet_on_sofa&limit=10")
+                self.assertEqual(st_ev3, 200)
+                self.assertEqual(json.loads(ev3_raw.decode("utf-8"))["count"], 2)
+
+                # Arming mode hot switch
+                st_arm, _, arm_raw = _http_call(
+                    f"{base}/api/vision/arm",
+                    method="POST",
+                    body={"arming_mode": "away"},
+                )
+                self.assertEqual(st_arm, 200)
+                self.assertEqual(json.loads(arm_raw.decode("utf-8"))["arming_mode"], "away")
+                self.assertEqual(ctrl.cfg["vision"]["monitor"]["arming_mode"], "away")
+                self.assertEqual(ctrl.store.snapshot()["vision_status"]["arming_mode"], "away")
+                st_arm_bad, _, _ = _http_call(
+                    f"{base}/api/vision/arm",
+                    method="POST",
+                    body={"arming_mode": "vacation"},
+                )
+                self.assertEqual(st_arm_bad, 400)
+
+                # Vision ask reuses VoiceIntentAgent
+                ctrl.agent.handle_text = lambda q: IntentResult(
+                    handled=True, reply=f"环境问答:{q}", mode="llm"
+                )
+                st_ask, _, ask_raw = _http_call(
+                    f"{base}/api/vision/ask",
+                    method="POST",
+                    body={"question": "沙发上有猫吗"},
+                )
+                self.assertEqual(st_ask, 200)
+                ask_json = json.loads(ask_raw.decode("utf-8"))
+                self.assertTrue(ask_json["ok"])
+                self.assertEqual(ask_json["reply"], "环境问答:沙发上有猫吗")
+                self.assertIn("cloud_upload_allowed", ask_json)
+                st_ask_bad, _, _ = _http_call(
+                    f"{base}/api/vision/ask", method="POST", body={"question": ""}
+                )
+                self.assertEqual(st_ask_bad, 400)
+
+                # LLM probe_vision sends a tiny synthetic image payload
+                st_probe, _, probe_raw = _http_call(
+                    f"{base}/api/test/llm",
+                    method="POST",
+                    body={"probe_vision": True},
+                )
+                self.assertEqual(st_probe, 200)
+                probe_json = json.loads(probe_raw.decode("utf-8"))
+                self.assertTrue(probe_json["ok"])
+                self.assertTrue(probe_json["vision_probe"])
+                self.assertGreater(probe_json["probe_image_bytes"], 100)
+                self.assertNotIn("ai-vision-key-777", probe_raw.decode("utf-8"))
+                last_post = fake_sess.post_calls[-1]["json"]
+                content = last_post["messages"][0]["content"]
+                self.assertIsInstance(content, list)
+                self.assertTrue(any(p.get("type") == "image_url" for p in content))
+
+                # Config save with new Phase 1 fields keeps base config.yaml untouched
+                base_before = (root / "config.yaml").read_text(encoding="utf-8")
+                st_cfg, _, cfg_raw = _http_call(f"{base}/api/config")
+                self.assertEqual(st_cfg, 200)
+                edited = json.loads(cfg_raw.decode("utf-8"))["config"]
+                edited["ai"]["capabilities"]["max_frames"] = 2
+                edited["ai"]["budget_reserve_pct"] = 25
+                edited["vision"]["privacy"]["cloud_upload_policy"] = "by_mode"
+                edited["vision"]["privacy"]["mode_upload_policy"]["home"] = "ask_only"
+                edited["vision"]["storage"]["save_snapshots"] = True
+                edited["alerts"]["ha_notify_min_severity"] = "alert"
+                st_save, _, save_raw = _http_call(
+                    f"{base}/api/config", method="POST", body={"config": edited}
+                )
+                self.assertEqual(st_save, 200)
+                self.assertTrue(json.loads(save_raw.decode("utf-8"))["ok"])
+                self.assertEqual((root / "config.yaml").read_text(encoding="utf-8"), base_before)
+                self.assertTrue((root / "config.local.yaml").is_file())
+                self.assertIn("max_frames: 2", (root / "config.local.yaml").read_text(encoding="utf-8"))
+                self.assertEqual(ctrl.vlm.capabilities["max_frames"], 2)
+                self.assertEqual(ctrl.vlm.budget_reserve_pct, 25)
+                self.assertFalse(ctrl.cfg["vision"]["storage"]["save_snapshots"])
+                self.assertEqual(ctrl.cfg["alerts"]["ha_notify_min_severity"], "alert")
+
+                # With auth token configured: privacy blocks snapshot, otherwise sanitized JPEG returns.
+                srv.auth_token = "media-pass-9"
+                auth_headers = {"X-Pinea-Token": "media-pass-9"}
+                ctrl.store.set_privacy_mode(True)
+                st_priv, _, _ = _http_call(f"{base}/api/vision/snapshot", headers=auth_headers)
+                self.assertEqual(st_priv, 403)
+                ctrl.store.set_privacy_mode(False)
+                ctrl.vision._latest_frame = Image.new("RGB", (80, 60), (180, 180, 180))
+                st_ok_snap, hdrs, jpeg = _http_call(f"{base}/api/vision/snapshot", headers=auth_headers)
+                self.assertEqual(st_ok_snap, 200)
+                self.assertIn("image/jpeg", hdrs.get("content-type", ""))
+                self.assertEqual(jpeg[:2], b"\xff\xd8")
+            finally:
+                srv.stop()
+                ctrl.close()
+
+    def test_csrf_origin_content_type_and_vision_ask_policy_end_to_end(self) -> None:
+        from unittest.mock import MagicMock
+
+        def raw_call(url: str, method: str, body: bytes | None, headers: dict[str, str]):
+            req = Request(url, data=body, method=method)
+            for k, v in headers.items():
+                req.add_header(k, v)
+            try:
+                with urlopen(req, timeout=5) as resp:
+                    return resp.status, {k.lower(): v for k, v in resp.headers.items()}, resp.read()
+            except HTTPError as err:
+                try:
+                    return err.code, {k.lower(): v for k, v in err.headers.items()}, err.read()
+                finally:
+                    err.close()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self._make_temp_cfg_dir(
+                tmp,
+                {
+                    "ai": {
+                        "protocol": "chat_completions",
+                        "model": "MiniCPM-V-4.7-35B-A3B",
+                        "api_base": "https://api.example.com/v1",
+                        "api_key": "ai-csrf-key-321",
+                    },
+                    "vision": {"privacy": {"cloud_upload_policy": "off"}},
+                    "home_assistant": {"token": "ha-csrf-tok-321"},
+                },
+            )
+            cfg = load_config(root, picoclaw_dir=None, modelbest_dir=None)
+            ctrl = PineaHomeController(cfg, base_dir=root)
+            fake_sess = _FakeDiagSession()
+            srv = WebAdminServer(
+                ctrl,
+                base_dir=root,
+                host="127.0.0.1",
+                port=0,
+                picoclaw_dir=None,
+                modelbest_dir=None,
+                diag_session=fake_sess,
+            )
+            port = srv.start()
+            base = f"http://127.0.0.1:{port}"
+            try:
+                # Non-JSON write request rejected with 415.
+                st_ctype, _, _ = raw_call(
+                    f"{base}/api/vision/arm",
+                    "POST",
+                    b'{"arming_mode":"away"}',
+                    {"Content-Type": "text/plain"},
+                )
+                self.assertEqual(st_ctype, 415)
+
+                # Cross-site Origin rejected with 403.
+                st_origin, _, _ = _http_call(
+                    f"{base}/api/vision/arm",
+                    method="POST",
+                    body={"arming_mode": "away"},
+                    headers={"Origin": "http://evil.example"},
+                )
+                self.assertEqual(st_origin, 403)
+                self.assertEqual(ctrl.store.snapshot()["vision_status"]["arming_mode"], "home")
+
+                # Same-origin Origin and JSON charset suffix are accepted.
+                st_same, _, _ = _http_call(
+                    f"{base}/api/vision/arm",
+                    method="POST",
+                    body={"arming_mode": "night"},
+                    headers={"Origin": f"http://127.0.0.1:{port}"},
+                )
+                self.assertEqual(st_same, 200)
+                self.assertEqual(ctrl.store.snapshot()["vision_status"]["arming_mode"], "night")
+                st_charset, _, _ = raw_call(
+                    f"{base}/api/vision/arm",
+                    "POST",
+                    b'{"arming_mode":"away"}',
+                    {"Content-Type": "application/json; charset=utf-8"},
+                )
+                self.assertEqual(st_charset, 200)
+                self.assertEqual(ctrl.store.snapshot()["vision_status"]["arming_mode"], "away")
+
+                # /api/vision/ask end-to-end obeys cloud_upload_policy=off (no JPEG attached).
+                llm_resp = MagicMock()
+                llm_resp.status_code = 200
+                llm_resp.raise_for_status.return_value = None
+                llm_resp.json.return_value = {
+                    "choices": [{"message": {"content": "仅文字状态：客厅正常"}}]
+                }
+                agent_sess = MagicMock()
+                agent_sess.post.return_value = llm_resp
+                ctrl.agent.session = agent_sess
+                capture_spy = MagicMock(return_value=b"\xff\xd8should-not-send")
+                ctrl.vision.capture_jpeg_bytes = capture_spy
+                ctrl.vision._latest_frame = Image.new("RGB", (80, 60), (120, 120, 120))
+
+                st_ask, _, ask_raw = _http_call(
+                    f"{base}/api/vision/ask",
+                    method="POST",
+                    body={"question": "沙发上有猫吗"},
+                )
+                self.assertEqual(st_ask, 200)
+                ask_json = json.loads(ask_raw.decode("utf-8"))
+                self.assertTrue(ask_json["ok"])
+                self.assertFalse(ask_json["cloud_upload_allowed"])
+                self.assertEqual(ask_json["cloud_policy_reason"], "policy_off")
+                self.assertEqual(ask_json["reply"], "仅文字状态：客厅正常")
+                capture_spy.assert_not_called()
+                self.assertEqual(ctrl.vlm.calls_today(), 0)
+                payload = agent_sess.post.call_args[1]["json"]
+                self.assertEqual(payload["messages"][1]["content"], "沙发上有猫吗")
+                self.assertNotIn("image_url", str(payload))
+
+                # probe_vision follows ai.capabilities (custom token field, null temperature).
+                st_probe, _, probe_raw = _http_call(
+                    f"{base}/api/test/llm",
+                    method="POST",
+                    body={
+                        "probe_vision": True,
+                        "capabilities": {
+                            "max_tokens": 64,
+                            "max_tokens_field": "max_completion_tokens",
+                            "temperature": None,
+                        },
+                    },
+                )
+                self.assertEqual(st_probe, 200)
+                self.assertTrue(json.loads(probe_raw.decode("utf-8"))["vision_probe"])
+                probe_payload = fake_sess.post_calls[-1]["json"]
+                self.assertEqual(probe_payload["max_completion_tokens"], 64)
+                self.assertNotIn("max_tokens", probe_payload)
+                self.assertNotIn("temperature", probe_payload)
+                self.assertTrue(
+                    any(
+                        part.get("type") == "image_url"
+                        for part in probe_payload["messages"][0]["content"]
+                    )
+                )
+            finally:
+                srv.stop()
+                ctrl.close()
 
 
 if __name__ == "__main__":

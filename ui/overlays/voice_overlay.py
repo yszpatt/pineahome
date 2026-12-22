@@ -36,14 +36,30 @@ def render_voice_overlay(
     draw_sprite(img, assets, "modal_voice", mx, my, fallback_rect=(mx, my, mw, mh))
 
     phase = str(vs.get("phase", "idle"))
-    phase_lbl = {
-        "listening": "请说话，正在聆听...",
-        "recognizing": "正在识别语音...",
-        "thinking": "正在执行中...",
-        "speaking": "执行完成",
+    is_realtime = str(vs.get("mode", "")) == "realtime" or bool(vs.get("realtime"))
+    is_degraded = bool(vs.get("degraded")) or (
+        str(vs.get("status", "")) == "degraded"
+        and str(vs.get("mode", "")) != "realtime"
+    )
+    labels = {
+        "idle": "实时对话中 · 点击结束" if is_realtime else "语音控制",
+        "connecting": "正在连接 o5 实时对话...",
+        "listening": "实时对话中 · 正在聆听..." if is_realtime else "请说话，正在聆听...",
+        "recognizing": "实时对话中 · 正在识别..." if is_realtime else "正在识别语音...",
+        "thinking": "正在执行设备指令..." if is_realtime else "正在执行中...",
+        "executing": "正在执行设备指令...",
+        "speaking": "正在说话..." if is_realtime else "执行完成",
+        "degraded": "实时对话不可用，已切换本地语音",
         "error": "未能听清",
-    }.get(phase, "语音控制")
-    accent = RGB_TEAL if phase in ("listening", "speaking") else (RGB_DANGER if phase == "error" else RGB_BLUE)
+    }
+    phase_lbl = labels.get(phase, "语音控制")
+    if is_degraded and phase not in ("error", "degraded"):
+        phase_lbl = "实时已降级 · 本地语音"
+    accent = (
+        RGB_TEAL
+        if phase in ("listening", "speaking")
+        else (RGB_DANGER if phase == "error" else (RGB_AMBER if is_degraded else RGB_BLUE))
+    )
 
     draw_text(img, mx + 24, my + 18, phase_lbl, color=accent, font=FONT_MD)
 
@@ -56,9 +72,14 @@ def render_voice_overlay(
     transcript = str(vs.get("transcript") or "试试说：“打开客厅主灯”")
     draw_wrapped_text(img, mx + 38, my + 86, mw - 76, transcript, color=RGB_INK, font=FONT_SM, max_lines=2, line_step=25)
 
-    # Rounded stone reply box
+    # Rounded stone reply / realtime caption box
     draw_sprite(img, assets, "voice_box", mx + 24, my + 156, fallback_rect=(mx + 24, my + 156, mw - 48, 68))
-    reply = str(vs.get("error") or vs.get("reply") or "支持：调高空调温度、打开观影模式、开启隐私")
+    reply = str(
+        vs.get("error")
+        or vs.get("reply")
+        or vs.get("caption")
+        or ("正在与 o5 实时多模态模型交谈..." if is_realtime else "支持：调高空调温度、打开观影模式、开启隐私")
+    )
     r_col = RGB_AMBER if vs.get("error") else RGB_INK_SUB
     draw_wrapped_text(img, mx + 38, my + 166, mw - 76, reply, color=r_col, font=FONT_SM, max_lines=2, line_step=25)
 

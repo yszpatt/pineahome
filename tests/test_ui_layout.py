@@ -294,6 +294,40 @@ class UILayoutTests(unittest.TestCase):
         render_app_frame(canvas, self.store.snapshot(), sensor_cfg, hm_s, assets=self.assets)
         self.assertIsNone(hm_s.hit_test((450, 118)))
 
+    def test_vision_rule_toggle_render_sync_and_arming_badge(self) -> None:
+        ctrl = PineaHomeController(self.cfg)
+        ctrl.store.set_active_tab(2)
+        ctrl.store.set_privacy_mode(False)
+        canvas = MockCanvas()
+        hm = HitMap()
+
+        def rendered_texts() -> list[str]:
+            canvas.ops.clear()
+            hm.clear()
+            render_app_frame(canvas, ctrl.store.snapshot(), ctrl.cfg, hm, assets=self.assets)
+            return [op[3] for op in canvas.ops if op[0] == "str"]
+
+        texts = rendered_texts()
+        self.assertTrue(any("3/4 启用" in t for t in texts))
+        self.assertTrue(any("home" in t for t in texts))
+
+        # Toggling a rule updates snapshot vision_status rules and re-renders synced state.
+        ctrl.handle_action("toggle_rule", "welcome_home")
+        self.assertFalse(ctrl.store.snapshot()["vision_status"]["rules"]["welcome_home"])
+        texts2 = rendered_texts()
+        self.assertTrue(any("2/4 启用" in t for t in texts2))
+        self.assertFalse(any("3/4 启用" in t for t in texts2))
+
+        ctrl.handle_action("toggle_rule", "welcome_home")
+        texts3 = rendered_texts()
+        self.assertTrue(any("3/4 启用" in t for t in texts3))
+
+        # Arming mode badge on the left card reflects runtime arming_mode.
+        ctrl.set_arming_mode("away")
+        texts4 = rendered_texts()
+        self.assertTrue(any("away" in t for t in texts4))
+        self.assertTrue(any("离家" in t for t in texts4))
+
 
 if __name__ == "__main__":
     unittest.main()

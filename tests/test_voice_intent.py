@@ -21,6 +21,7 @@ from voice.audio_mgr import AudioManager, compute_rms_db, pcm_bytes_to_wav_bytes
 from voice.intent_agent import VoiceIntentAgent
 from voice.offline_asr import OfflineCommandASR, WakeWordListener, parse_worker_events, parse_worker_line
 from voice.tts_router import TTSRouter
+from vision.event_store import VisionEventStore
 
 
 def _ok_resp(payload):
@@ -314,7 +315,7 @@ class VoiceAndIntentTests(unittest.TestCase):
         sofa_cfg = deep_merge(
             self.cfg,
             {
-                "ai": {"api_base": "https://api.example.com/v1", "api_key": "k-test"},
+                "ai": {"protocol": "chat_completions", "model": "MiniCPM-V-4.7-35B-A3B", "api_base": "https://api.example.com/v1", "api_key": "k-test"},
                 "rooms": [
                     {
                         "id": "living_room",
@@ -347,6 +348,141 @@ class VoiceAndIntentTests(unittest.TestCase):
 
         agent.handle_text("沙发上有猫吗")
         vision_mock.capture_jpeg_bytes.assert_called_once()
+
+    def test_cloud_upload_policy_off_never_attaches_camera_jpeg(self) -> None:
+        cfg_off = deep_merge(
+            self.cfg,
+            {
+                "ai": {"protocol": "chat_completions", "model": "MiniCPM-V-4.7-35B-A3B", "api_base": "https://api.example.com/v1", "api_key": "k-test"},
+                "vision": {"privacy": {"cloud_upload_policy": "off"}},
+            },
+        )
+        vision_mock = MagicMock()
+        vision_mock.capture_jpeg_bytes.return_value = b"\xff\xd8jpeg"
+        llm_sess = MagicMock()
+        llm_sess.post.return_value = _ok_resp({"choices": [{"message": {"content": "看不到画面，仅依据状态"}}]})
+        agent = VoiceIntentAgent(cfg_off, self.tools, self.store, vision_pipeline=vision_mock, session=llm_sess)
+
+        res = agent.handle_text("沙发上有猫吗")
+        self.assertTrue(res.handled)
+        vision_mock.capture_jpeg_bytes.assert_not_called()
+        payload = llm_sess.post.call_args[1]["json"]
+        user_content = payload["messages"][1]["content"]
+        self.assertEqual(user_content, "沙发上有猫吗")
+        self.assertNotIn("image_url", str(payload))
+
+    def test_visual_qa_consumes_budget_fail_closed_and_follows_capabilities(self) -> None:
+        cfg_llm = deep_merge(
+            self.cfg,
+            {
+                "ai": {
+                    "protocol": "chat_completions",
+                    "model": "MiniCPM-V-4.7-35B-A3B",
+                    "api_base": "https://api.example.com/v1",
+                    "api_key": "k-test",
+                    "capabilities": {
+                        "max_tokens": 123,
+                        "max_tokens_field": "max_completion_tokens",
+                        "temperature": None,
+                    },
+                }
+            },
+        )
+        vision_mock = MagicMock()
+        vision_mock.capture_jpeg_bytes.return_value = b"\xff\xd8jpeg"
+        llm_sess = MagicMock()
+        llm_sess.post.return_value = _ok_resp({"choices": [{"message": {"content": "看到猫"}}]})
+        vlm_client = MagicMock()
+        vlm_client.try_consume_budget.return_value = True
+        agent = VoiceIntentAgent(
+            cfg_llm,
+            self.tools,
+            self.store,
+            vision_pipeline=vision_mock,
+            session=llm_sess,
+            vlm_client=vlm_client,
+        )
+        agent.handle_text("沙发上有猫吗")
+        vlm_client.try_consume_budget.assert_called_once_with(priority=0)
+        vision_mock.capture_jpeg_bytes.assert_called_once()
+        payload = llm_sess.post.call_args[1]["json"]
+        self.assertEqual(payload["max_completion_tokens"], 123)
+        self.assertNotIn("max_tokens", payload)
+        self.assertNotIn("temperature", payload)
+        user_content = payload["messages"][1]["content"]
+        self.assertIsInstance(user_content, list)
+        self.assertTrue(any(part.get("type") == "image_url" for part in user_content))
+
+        # Budget check exception must fail closed and never attach camera pixels.
+        vision_mock_err = MagicMock()
+        vision_mock_err.capture_jpeg_bytes.return_value = b"\xff\xd8jpeg"
+        llm_sess_err = MagicMock()
+        llm_sess_err.post.return_value = _ok_resp({"choices": [{"message": {"content": "仅文字回答"}}]})
+        vlm_err = MagicMock()
+        vlm_err.try_consume_budget.side_effect = RuntimeError("budget store down")
+        agent_err = VoiceIntentAgent(
+            cfg_llm,
+            self.tools,
+            self.store,
+            vision_pipeline=vision_mock_err,
+            session=llm_sess_err,
+            vlm_client=vlm_err,
+        )
+        agent_err.handle_text("沙发上有猫吗")
+        vision_mock_err.capture_jpeg_bytes.assert_not_called()
+        payload_err = llm_sess_err.post.call_args[1]["json"]
+        self.assertEqual(payload_err["messages"][1]["content"], "沙发上有猫吗")
+        self.assertNotIn("image_url", str(payload_err))
+
+        # Budget exhausted (False) also blocks attaching image.
+        vision_mock_no = MagicMock()
+        vision_mock_no.capture_jpeg_bytes.return_value = b"\xff\xd8jpeg"
+        llm_sess_no = MagicMock()
+        llm_sess_no.post.return_value = _ok_resp({"choices": [{"message": {"content": "额度不足"}}]})
+        vlm_no = MagicMock()
+        vlm_no.try_consume_budget.return_value = False
+        agent_no = VoiceIntentAgent(
+            cfg_llm,
+            self.tools,
+            self.store,
+            vision_pipeline=vision_mock_no,
+            session=llm_sess_no,
+            vlm_client=vlm_no,
+        )
+        agent_no.handle_text("沙发上有猫吗")
+        vision_mock_no.capture_jpeg_bytes.assert_not_called()
+        self.assertNotIn("image_url", str(llm_sess_no.post.call_args[1]["json"]))
+
+    def test_recent_event_timeline_injected_into_llm_system_prompt(self) -> None:
+        cfg_llm = deep_merge(
+            self.cfg,
+            {"ai": {"protocol": "chat_completions", "model": "MiniCPM-V-4.7-35B-A3B", "api_base": "https://api.example.com/v1", "api_key": "k-test"}},
+        )
+        event_store = VisionEventStore(":memory:")
+        event_store.record_event(
+            "rule_trigger", "pet_on_sofa", "warning", "宠物上沙发提醒", "检测到猫停留在沙发"
+        )
+        vision_mock = MagicMock()
+        vision_mock.capture_jpeg_bytes.return_value = None
+        llm_sess = MagicMock()
+        llm_sess.post.return_value = _ok_resp({"choices": [{"message": {"content": "刚才有宠物上沙发"}}]})
+        agent = VoiceIntentAgent(
+            cfg_llm,
+            self.tools,
+            self.store,
+            vision_pipeline=vision_mock,
+            session=llm_sess,
+            event_store=event_store,
+        )
+        try:
+            res = agent.handle_text("客厅里刚才有什么情况")
+            self.assertTrue(res.handled)
+            system_prompt = llm_sess.post.call_args[1]["json"]["messages"][0]["content"]
+            self.assertIn("近期视觉事件时间线", system_prompt)
+            self.assertIn("宠物上沙发提醒", system_prompt)
+            self.assertIn("检测到猫停留在沙发", system_prompt)
+        finally:
+            event_store.close()
 
 
 if __name__ == "__main__":

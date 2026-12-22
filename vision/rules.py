@@ -102,6 +102,8 @@ class SpatialRuleEngine:
         self._pet_sofa_since: float | None = None
         self._fall_since: float | None = None
         self._last_triggered: dict[str, float] = {}
+        # Set when pet_on_sofa fires so welcome_home is re-armed after the room returns to idle.
+        self._welcome_rearmed: bool = False
 
     def apply_config(self, cfg: dict[str, Any]) -> None:
         """Hot-reload spatial rule thresholds, ROIs, and per-rule parameters."""
@@ -143,16 +145,19 @@ class SpatialRuleEngine:
 
         triggers: list[RuleTrigger] = []
 
-        # 1. Welcome home: transition from sustained absence -> person appears
+        # 1. Welcome home: transition from sustained idle (no person and no pet) -> person appears.
+        # A pet must not count as an occupant or keep the room committed: any pet presence
+        # resets the idle timer, and a welcome trigger requires a clean person-only frame.
         wh_cfg = self.rules_cfg.get("welcome_home", {})
-        if persons:
+        if persons and not pets:
             if (
                 wh_cfg.get("enabled", False)
                 and self._absent_since is not None
                 and (ts - self._absent_since) >= float(wh_cfg.get("absence_threshold_s", 180.0))
-                and self._cooldown_ready("welcome_home", ts)
+                and (self._welcome_rearmed or self._cooldown_ready("welcome_home", ts))
             ):
                 self.mark_triggered("welcome_home", ts)
+                self._welcome_rearmed = False
                 triggers.append(
                     RuleTrigger(
                         rule_id="welcome_home",
@@ -165,6 +170,9 @@ class SpatialRuleEngine:
                         scene_id=wh_cfg.get("scene_id") or None,
                     )
                 )
+            self._absent_since = None
+        elif persons or pets:
+            # Pet present (with or without a person): the room is not idle, restart idle timer.
             self._absent_since = None
         else:
             if self._absent_since is None:
@@ -186,6 +194,9 @@ class SpatialRuleEngine:
             elif (ts - self._pet_sofa_since) >= float(pet_cfg.get("dwell_s", 1.5)):
                 if self._cooldown_ready("pet_on_sofa", ts):
                     self.mark_triggered("pet_on_sofa", ts)
+                    # Re-arm welcome_home so a return to idle after a pet episode can fire again
+                    # even if the previous welcome_home cooldown has not expired yet.
+                    self._welcome_rearmed = True
                     triggers.append(
                         RuleTrigger(
                             rule_id="pet_on_sofa",

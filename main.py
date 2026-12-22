@@ -13,7 +13,8 @@ APP_ROOT = Path(__file__).resolve().parent
 if str(APP_ROOT) not in sys.path:
     sys.path.insert(0, str(APP_ROOT))
 
-from config import load_config
+from config import VALID_ARMING_MODES, load_config
+from core.alert_dispatcher import AlertDispatcher
 from core.event_bus import EventBus
 from core.state_store import StateStore
 from core.watchdog import SystemWatchdog
@@ -51,12 +52,14 @@ from ui.theme import (
     load_fonts,
 )
 from ui.theme import FONT_SM
+from vision.event_store import VisionEventStore
 from vision.pipeline import VisionPipeline
 from vision.rules import SpatialRuleEngine
 from vision.vlm_client import VLMClient
 from voice.asr_client import SenseVoiceASRClient
 from voice.audio_mgr import AudioManager
 from voice.intent_agent import VoiceIntentAgent
+from voice.o5_realtime_session import O5RealtimeSession
 from voice.offline_asr import WakeWordListener
 from voice.tts_router import TTSRouter
 
@@ -205,22 +208,144 @@ class PineaHomeController:
         self.tools = HAToolExecutor(self.ha, self.store, cfg, self.bus, fill_light=self.fill_light)
         self.rules = SpatialRuleEngine(cfg)
         self.vlm = VLMClient(cfg)
+        self.vlm.privacy_check = lambda: bool(
+            self.store.status_summary(max_alerts=0)["privacy_mode"]
+        )
+
+        v_cfg = cfg.get("vision", {})
+        storage_cfg = v_cfg.get("storage", {}) if isinstance(v_cfg, dict) else {}
+        db_path = str(storage_cfg.get("db_path", "data/events.db") or "data/events.db")
+        if db_path != ":memory:":
+            db_file = Path(db_path)
+            if not db_file.is_absolute():
+                db_file = self.base_dir / db_file
+            db_path = str(db_file)
+        self.event_store = VisionEventStore(
+            db_path=db_path,
+            max_events=int(storage_cfg.get("max_events", 500) or 500),
+            retention_days=int(storage_cfg.get("retention_days", 7) if storage_cfg.get("retention_days") is not None else 7),
+        )
+
         self.tts = TTSRouter(cfg, self.ha, self.audio, self.store, self.bus)
-        self.vision = VisionPipeline(cfg, self.rules, self.vlm, self.tools, self.tts, self.store, self.bus)
+        self.dispatcher = AlertDispatcher(
+            self.store,
+            event_store=self.event_store,
+            tts_router=self.tts,
+            ha_client=self.ha,
+            cfg_getter=lambda: self.cfg,
+        )
+        self.bus.subscribe("device.privacy_changed", self._on_privacy_changed)
+        self.bus.subscribe("scene.triggered", self._on_scene_triggered_arming)
+
+        self.vision = VisionPipeline(
+            cfg,
+            self.rules,
+            self.vlm,
+            self.tools,
+            self.tts,
+            self.store,
+            self.bus,
+            event_store=self.event_store,
+            alert_dispatcher=self.dispatcher,
+            scene_trigger=self.trigger_scene,
+        )
         self.asr = SenseVoiceASRClient(cfg)
-        self.agent = VoiceIntentAgent(cfg, self.tools, self.store, vision_pipeline=self.vision)
+        self.agent = VoiceIntentAgent(
+            cfg,
+            self.tools,
+            self.store,
+            vision_pipeline=self.vision,
+            event_store=self.event_store,
+            vlm_client=self.vlm,
+            scene_trigger=self.trigger_scene,
+        )
         self.wake_listener = WakeWordListener(cfg, on_wake=self._on_wake_word)
         self.watchdog = SystemWatchdog(cfg, self.store, self.bus, vlm_client=self.vlm)
 
         self._voice_lock = threading.Lock()
         self._voice_running = False
         self._voice_cancel = threading.Event()
+        self._realtime_lock = threading.Lock()
+        self._realtime_session: Any = None
+        self.realtime_state = "idle"
         self._exit_requested = False
 
         self.standby_timeout_s = float(cfg.get("device", {}).get("standby_timeout_s", 120))
         self.last_interaction_ts = pytime.monotonic()
 
-        self.bus.subscribe("device.privacy_changed", self._on_privacy_changed)
+    def _on_scene_triggered_arming(self, event: Any) -> None:
+        scene_id = str(event.payload.get("scene_id") or "").strip()
+        if scene_id:
+            self.store.set_active_scene(scene_id, result=event.payload)
+        scene_map = self.cfg.get("vision", {}).get("monitor", {}).get("scene_arming_map", {})
+        if isinstance(scene_map, dict) and scene_id in scene_map:
+            mode = str(scene_map.get(scene_id) or "").strip().lower()
+            if mode in VALID_ARMING_MODES:
+                self.set_arming_mode(mode)
+
+    def set_arming_mode(self, mode: str) -> str:
+        """Validate and hot-switch vision arming mode (home / away / night)."""
+        normalized = str(mode or "").strip().lower()
+        if normalized not in VALID_ARMING_MODES:
+            raise ValueError(f"arming_mode must be one of {sorted(VALID_ARMING_MODES)}")
+        self.cfg.setdefault("vision", {}).setdefault("monitor", {})["arming_mode"] = normalized
+        self.store.update_vision(arming_mode=normalized)
+        scene_map = self.cfg.get("vision", {}).get("monitor", {}).get("scene_arming_map", {})
+        if isinstance(scene_map, dict):
+            cur_scene = str(self.store.snapshot().get("active_scene") or "").strip()
+            if str(scene_map.get(cur_scene, "") or "").strip().lower() != normalized:
+                for sid, mapped in scene_map.items():
+                    if str(mapped or "").strip().lower() == normalized:
+                        self.store.set_active_scene(str(sid).strip())
+                        break
+        self.bus.publish("vision.arming_changed", {"arming_mode": normalized})
+        return normalized
+
+    def trigger_scene(self, scene_id: str, source: str = "manual") -> dict[str, Any]:
+        """Trigger a scene with bound local actions, arming sync, and toast feedback."""
+        sid = str(scene_id or "").strip()
+        prev_toast = self.store.snapshot().get("active_toast")
+        prev_toast_id = prev_toast.get("id") if isinstance(prev_toast, dict) else None
+        res = self.tools.execute("ha_trigger_scene", {"scene_id": sid, "source": source})
+        scene_name = str(res.get("scene_name") or sid)
+        if not res.get("ok"):
+            title = "场景执行失败"
+            msg = str(res.get("message") or res.get("error") or sid)
+            sev = "warning"
+        elif res.get("partial"):
+            title = f"场景提示 · {scene_name}"
+            msg = str(res.get("message") or "")
+            sev = "warning"
+        else:
+            title = f"已切换 · {scene_name}"
+            msg = str(res.get("message") or "")
+            sev = "info"
+
+        cur_toast = self.store.snapshot().get("active_toast")
+        fresh_high_toast = (
+            isinstance(cur_toast, dict)
+            and cur_toast.get("id") != prev_toast_id
+            and str(cur_toast.get("severity") or "") in ("warning", "alert")
+        )
+        sev_rank = {"info": 0, "warning": 1, "alert": 2}
+        cur_rank = sev_rank.get(str((cur_toast or {}).get("severity") or ""), -1) if isinstance(cur_toast, dict) else -1
+        suppressed_by_fresh_high = fresh_high_toast and sev_rank.get(sev, 0) <= cur_rank
+        if not suppressed_by_fresh_high:
+            self.store.push_alert(
+                title,
+                msg,
+                severity=sev,
+                ttl_s=6.0 if sev == "info" else 8.0,
+                source=f"scene:{source}",
+            )
+        return res
+
+    def close(self) -> None:
+        """Gracefully release event store resources on shutdown."""
+        try:
+            self.event_store.close()
+        except Exception:
+            pass
 
     def _reconnect_ha(self) -> None:
         self.ha.stop()
@@ -300,6 +425,12 @@ class PineaHomeController:
             self.rules.apply_config(new_cfg)
             self.vision.apply_config(new_cfg)
             self.watchdog.apply_config(new_cfg, vlm_client=self.vlm)
+            storage_cfg = new_cfg.get("vision", {}).get("storage", {})
+            if isinstance(storage_cfg, dict):
+                self.event_store.apply_config(
+                    max_events=int(storage_cfg.get("max_events", 500) or 500),
+                    retention_days=int(storage_cfg.get("retention_days", 7) if storage_cfg.get("retention_days") is not None else 7),
+                )
 
             applied = [
                 "device",
@@ -309,6 +440,7 @@ class PineaHomeController:
                 "tts",
                 "ai",
                 "vision",
+                "alerts",
                 "watchdog",
                 "rooms_scenes",
             ]
@@ -328,7 +460,14 @@ class PineaHomeController:
         enabled = bool(event.payload.get("enabled"))
         self.state_led.set_mode("off" if enabled else "activity")
         self.store.set_led_mode("off" if enabled else "activity")
+        with self._realtime_lock:
+            active_sess = self._realtime_session
         if enabled:
+            if active_sess is not None:
+                try:
+                    active_sess.stop("privacy")
+                except Exception:
+                    pass
             self.wake_listener.pause()
         else:
             self.wake_listener.resume()
@@ -356,12 +495,148 @@ class PineaHomeController:
 
         self.store.set_screen_awake(True)
         self.last_interaction_ts = pytime.monotonic()
-        self.store.update_voice(open=True, phase="listening", mic_db=-60.0, transcript="", reply="", error="")
+        mode = "realtime" if self._realtime_enabled() else "legacy"
+        self.store.update_voice(
+            open=True,
+            phase="listening",
+            mode=mode,
+            degraded=False,
+            status="",
+            mic_db=-60.0,
+            transcript="",
+            reply="",
+            error="",
+        )
         threading.Thread(target=self._run_voice_flow, name="pinea-voice", daemon=True).start()
+
+    def _realtime_enabled(self) -> bool:
+        ai_cfg = self.cfg.get("ai", {})
+        if not isinstance(ai_cfg, dict):
+            return False
+        protocol = str(ai_cfg.get("protocol", "o5_realtime") or "o5_realtime").strip().lower()
+        if protocol != "o5_realtime":
+            return False
+        rt_cfg = ai_cfg.get("realtime")
+        if not isinstance(rt_cfg, dict):
+            return True
+        return bool(rt_cfg.get("enabled", True))
+
+    def _create_realtime_session(self) -> Any:
+        return O5RealtimeSession(
+            self.cfg,
+            store=self.store,
+            tools=self.tools,
+            vision_pipeline=self.vision,
+            wake_listener=self.wake_listener,
+            vlm_client=self.vlm,
+            manage_wake=False,
+            on_state=self._on_realtime_state,
+        )
+
+    def _on_realtime_state(self, state: str) -> None:
+        self.realtime_state = str(state or "idle")
+
+    def get_realtime_state(self) -> str:
+        with self._realtime_lock:
+            sess = self._realtime_session
+        if sess is not None:
+            try:
+                return str(getattr(sess, "state", self.realtime_state) or self.realtime_state)
+            except Exception:
+                pass
+        return self.realtime_state
+
+    def _run_o5_realtime_branch(self) -> str:
+        """Run o5 realtime session; return 'fallback' when legacy voice should take over."""
+        rt_cfg = self.cfg.get("ai", {}).get("realtime", {})
+        if not isinstance(rt_cfg, dict):
+            rt_cfg = {}
+        fallback = bool(rt_cfg.get("fallback_to_legacy_voice", True))
+        self.realtime_state = "connecting"
+        self.store.update_voice(
+            mode="realtime",
+            phase="connecting",
+            degraded=False,
+            status="",
+            error="",
+            reply="",
+        )
+        session: Any = None
+        try:
+            session = self._create_realtime_session()
+            with self._realtime_lock:
+                self._realtime_session = session
+            if self._voice_cancel.is_set():
+                return "cancelled"
+            session.start()
+            while True:
+                running = bool(getattr(session, "is_running", False))
+                if not running:
+                    break
+                if self._voice_cancel.is_set():
+                    try:
+                        session.stop("user_stop")
+                    except Exception:
+                        pass
+                    break
+                session.join(timeout=0.05)
+            session.join(timeout=1.0)
+            outcome = str(getattr(session, "outcome", "") or "")
+            was_ready = bool(getattr(session, "was_ready", False))
+            if not outcome:
+                outcome = "completed" if was_ready else "failed"
+            if outcome == "failed":
+                err = str(getattr(session, "last_error", "") or "实时对话连接失败")
+                logger.info("o5 realtime unavailable (%s); fallback_to_legacy=%s", err, fallback)
+                if fallback:
+                    self.store.update_voice(
+                        phase="listening",
+                        mode="legacy",
+                        degraded=True,
+                        error="",
+                        reply="实时对话暂不可用，已切换本地语音",
+                        status="degraded",
+                    )
+                    return "fallback"
+                self.realtime_state = "idle"
+                self.store.update_voice(phase="error", error=err)
+                return "failed"
+            if outcome in ("privacy", "cancelled"):
+                self.store.update_voice(open=False, phase="idle", error="")
+                return outcome
+            self.store.update_voice(open=False, phase="idle", mic_db=-60.0)
+            return outcome
+        except Exception as exc:
+            logger.warning("o5 realtime session error: %s", exc)
+            if fallback:
+                self.store.update_voice(
+                    phase="listening",
+                    mode="legacy",
+                    degraded=True,
+                    error="",
+                    reply="实时对话异常，已切换本地语音",
+                    status="degraded",
+                )
+                return "fallback"
+            self.store.update_voice(phase="error", error=f"实时对话失败: {exc}")
+            return "failed"
+        finally:
+            with self._realtime_lock:
+                self._realtime_session = None
+            self.realtime_state = "idle"
 
     def _run_voice_flow(self) -> None:
         try:
             self.wake_listener.pause(wait_timeout_s=2.5)
+            if self._realtime_enabled():
+                branch = self._run_o5_realtime_branch()
+                if branch != "fallback":
+                    return
+                self.store.update_voice(
+                    phase="listening", mode="legacy", degraded=True, error="",
+                    transcript="", reply="实时对话不可用，已切换本地语音",
+                )
+            self.store.update_voice(mode="legacy", phase="listening", error="")
             self.audio.play_tone("start")
             pytime.sleep(0.06)
             pcm = self.audio.record_utterance(
@@ -428,6 +703,13 @@ class PineaHomeController:
             return
         if action == "close_voice":
             self._voice_cancel.set()
+            with self._realtime_lock:
+                sess = self._realtime_session
+            if sess is not None:
+                try:
+                    sess.stop("user_stop")
+                except Exception:
+                    pass
             self.store.update_voice(open=False, phase="idle")
             return
         if action == "dismiss_toast":
@@ -451,6 +733,12 @@ class PineaHomeController:
             self.rules.set_rule_enabled(rid, new_state)
             self.store.set_rule_enabled(rid, new_state)
             return
+        if action == "set_arming_mode":
+            try:
+                self.set_arming_mode(str(payload))
+            except ValueError:
+                pass
+            return
         if action == "set_fill_light":
             self.tools.execute("device_set_fill_light", {"duty": int(payload)})
             return
@@ -473,9 +761,7 @@ class PineaHomeController:
                 self.store.set_ha_connection(False, "offline", str(exc))
                 self.store.push_alert("同步失败", str(exc), severity="warning")
         elif action == "trigger_scene":
-            res = self.tools.execute("ha_trigger_scene", {"scene_id": str(payload)})
-            if not res.get("ok"):
-                self.store.push_alert("场景执行失败", str(res.get("message") or res.get("error")), severity="warning")
+            self.trigger_scene(str(payload), source="touch")
         elif action == "toggle_entity":
             res = self.ha.toggle_entity(str(payload))
             if not res.get("ok"):
@@ -613,6 +899,7 @@ def run_app() -> None:
         func_key.stop()
         ctrl.watchdog.stop()
         ctrl.vision.stop()
+        ctrl.close()
         ctrl.ha.stop()
         ctrl.fill_light.cleanup()
         ctrl.state_led.cleanup()

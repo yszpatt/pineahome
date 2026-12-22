@@ -38,11 +38,41 @@ voice:
   silence_threshold_db: -42.0
 
 ai:
-  api_base: ""
-  api_key: ""
-  model: "MiniCPM-V-4.7-35B-A3B"
+  protocol: "o5_realtime"        # "o5_realtime" (MiniCPM-o 实时全模态对话) | "chat_completions" (HTTP 兼容)
+  api_base: "https://api.modelbest.cn/v1"
+  realtime_url: "wss://api.modelbest.cn/v1/realtime"
+  api_key: ""                    # 留空自动使用板载 modelbest_devsig；填个人 Key 切换 Bearer
+  model: "MiniCPM-o-5.0"
+  fallback_http_model: "MiniCPM-V-4.7-35B-A3B" # HTTP 回退模型（绝不复用 realtime 模型）；留空则优雅降级
   timeout_s: 12.0
   daily_vlm_budget: 100
+  budget_reserve_pct: 20
+  capabilities:
+    multi_image: true
+    max_frames: 3
+    json_mode: "prompt"          # "prompt" | "json_object"
+    max_tokens: 350
+    max_tokens_field: "max_tokens" # "max_tokens" | "max_completion_tokens"
+    temperature: 0.2             # 设为 null 时请求体不携带 temperature 字段
+  realtime:
+    enabled: true
+    mode: "full_duplex"          # llama.cpp-omni 仅接受 full_duplex；旧值 omni 自动映射为 full_duplex
+    omni_mode: "video"           # "video" (听+看+说) | "audio" (仅听+说)
+    input_mode: "fc_duplex"      # "fc_duplex" (支持 HA 工具调用) | "full_duplex"
+    protocol_version: "5"        # "5" | "4" | "3" | "auto"
+    voice: "builtin:ref_minicpm_signature_fix.wav"
+    echo_mode: "auto"            # "auto" | "hwref" | "axfixed" | "subband" | "gate" | "half_duplex" | "off"
+    input_volume: 1.0            # 0.0 ~ 1.0 麦克风软件增益
+    output_volume: 0.65          # 0.0 ~ 1.0 扬声器增益（保守默认防啸叫）
+    mic_gate_while_playing: false # true=播放期半双工硬门控，false=全双工可打断
+    allow_barge_in: true
+    gate_tail_ms: 200
+    idle_timeout_s: 25           # 无人说话自动断开，省额度防发热
+    max_session_s: 180           # 单次实时会话硬上限
+    enable_video: true
+    video_jpeg_quality: 60       # 30 ~ 85，512x384 贴合模型像素预算
+    fallback_to_legacy_voice: true
+    system_prompt: ""
 
 vision:
   model_candidates:
@@ -55,6 +85,45 @@ vision:
   active_fps: 10
   confidence_threshold: 0.45
   preview_size: [320, 240]
+  privacy:
+    cloud_upload_policy: "by_mode" # "off" | "ask_only" | "guard_and_ask" | "by_mode"
+    mode_upload_policy:
+      home: "ask_only"
+      away: "guard_and_ask"
+      night: "guard_and_ask"
+    require_web_auth_for_media: true
+    privacy_masks: []            # 归一化 [x1, y1, x2, y2] 遮罩列表
+  motion:
+    enabled: true
+    grid_size: [32, 24]
+    sensitivity: 0.08            # 0.01 ~ 0.5
+    settle_delay_s: 1.5
+  frame_ring:
+    max_frames: 3
+    max_width: 512
+    jpeg_quality: 70
+    max_total_bytes: 153600      # 150KB 内存硬上限
+    ttl_s: 60.0
+  monitor:
+    arming_mode: "home"          # "home" | "away" | "night"
+    scene_arming_map:
+      "scene.leave_home": "away"
+      "scene.home_welcome": "home"
+      "scene.sleep_mode": "night"
+    context_reuse_ttl_s: 30.0
+    change_digest:
+      enabled: true
+      cooldown_s: 300.0
+  schedule:
+    quiet_hours_enabled: true
+    quiet_start: "23:00"
+    quiet_end: "07:30"
+    suppress_speaker_in_quiet: true
+  storage:
+    db_path: "data/events.db"
+    max_events: 500
+    retention_days: 7
+    save_snapshots: false
   rois:
     sofa: [0.22, 0.42, 0.78, 0.92]
     entryway: [0.02, 0.15, 0.30, 0.90]
@@ -94,6 +163,9 @@ vision:
       require_vlm: true
       speech: "检测到客厅可能有人员跌倒，请问您还好吗？"
       vlm_prompt: "请判断画面中人员是否发生异常跌倒且需要提醒帮助，返回 JSON: {\"confirmed\": true/false, \"summary\": \"...\", \"speech\": \"...\"}"
+
+alerts:
+  ha_notify_min_severity: "warning" # "off" | "info" | "warning" | "alert"
 
 rooms:
   - id: "living_room"
@@ -154,10 +226,24 @@ scenes:
     name: "回家模式"
     aliases: ["回家", "我回来了", "迎宾"]
     accent: "green"
+    actions:
+      - enabled: true
+        name: "沙发灯"
+        domain: "light"
+        service: "turn_on"
+        entity_id: "light.philips_cn_53515531_bulb_s_2_light"
+        match_keywords: ["沙发灯", "沙发", "sofa"]
   - id: "scene.leave_home"
     name: "离家模式"
     aliases: ["离家", "我出门了", "外出"]
     accent: "yellow"
+    actions:
+      - enabled: true
+        name: "沙发灯"
+        domain: "light"
+        service: "turn_off"
+        entity_id: "light.philips_cn_53515531_bulb_s_2_light"
+        match_keywords: ["沙发灯", "沙发", "sofa"]
   - id: "scene.movie_time"
     name: "观影模式"
     aliases: ["观影", "看电影", "影院模式"]

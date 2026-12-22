@@ -19,14 +19,17 @@ from config import (
     DEFAULT_MODELBEST_CFG_DIR,
     DEFAULT_PICOCLAW_DIR,
     SECRET_MASK_SENTINEL,
+    VALID_ARMING_MODES,
     get_secret_status,
     load_config,
     sanitize_config_for_api,
     save_local_config,
 )
 from core.watchdog import collect_system_health
+from vision.vlm_client import is_cloud_upload_allowed
 from web.diagnostics import (
     list_available_local_models,
+    probe_o5_realtime,
     test_asr_connection,
     test_ha_connection,
     test_llm_connection,
@@ -55,6 +58,7 @@ ALLOWED_ACTIONS = frozenset(
         "wake_screen",
         "manual_vlm_review",
         "toggle_rule",
+        "trigger_scene",
         "restart_wake_listener",
         "exit_app",
     }
@@ -182,6 +186,47 @@ class _WebAdminHandler(BaseHTTPRequestHandler):
         )
         return False
 
+    @staticmethod
+    def _origin_matches_host(origin: str, host_header: str) -> bool:
+        origin_txt = str(origin or "").strip()
+        host_txt = str(host_header or "").strip()
+        if not origin_txt or not host_txt:
+            return False
+        try:
+            op = urlparse(origin_txt)
+            if op.scheme not in ("http", "https") or not op.hostname:
+                return False
+            hp = urlparse("//" + host_txt)
+            if not hp.hostname:
+                return False
+            if op.hostname.lower() != hp.hostname.lower():
+                return False
+            op_port = op.port or (443 if op.scheme == "https" else 80)
+            host_port = hp.port
+            if host_port is None:
+                return True
+            return op_port == host_port
+        except ValueError:
+            return False
+
+    def _check_csrf(self) -> tuple[int, str] | None:
+        raw_ctype = str(self.headers.get("Content-Type") or "")
+        base_ctype = raw_ctype.split(";", 1)[0].strip().lower()
+        if base_ctype != "application/json":
+            return (
+                HTTPStatus.UNSUPPORTED_MEDIA_TYPE,
+                "写请求必须使用 Content-Type: application/json",
+            )
+        origin = self.headers.get("Origin")
+        if origin:
+            host = self.headers.get("Host") or ""
+            if not self._origin_matches_host(origin, host):
+                return (
+                    HTTPStatus.FORBIDDEN,
+                    "跨站请求已拒绝：Origin 与当前 Host 不一致",
+                )
+        return None
+
     def _dispatch(self, method: str) -> None:
         admin: WebAdminServer = self.server.admin  # type: ignore[attr-defined]
         if not admin.req_sem.acquire(timeout=2.0):
@@ -222,6 +267,14 @@ class _WebAdminHandler(BaseHTTPRequestHandler):
             if path.startswith("/api/"):
                 if not self._require_auth():
                     return
+
+                if method in ("POST", "PUT", "PATCH", "DELETE"):
+                    csrf_err = self._check_csrf()
+                    if csrf_err is not None:
+                        self._send_json(
+                            csrf_err[0], {"ok": False, "error": csrf_err[1]}
+                        )
+                        return
 
                 if method == "GET" and path == "/api/status":
                     self._send_json(HTTPStatus.OK, admin.get_status())
@@ -265,10 +318,65 @@ class _WebAdminHandler(BaseHTTPRequestHandler):
                     self._send_json(status, payload)
                     return
 
+                if method == "GET" and path == "/api/vision/context":
+                    status, payload = admin.get_vision_context()
+                    self._send_json(status, payload)
+                    return
+
+                if method == "GET" and path == "/api/vision/events":
+                    raw_limit = (query.get("limit") or ["30"])[0]
+                    raw_offset = (query.get("offset") or ["0"])[0]
+                    try:
+                        limit = int(raw_limit)
+                        offset = int(raw_offset)
+                    except (TypeError, ValueError):
+                        self._send_json(
+                            HTTPStatus.BAD_REQUEST,
+                            {"ok": False, "error": "limit and offset must be integers"},
+                        )
+                        return
+                    severity = (query.get("severity") or [""])[0]
+                    rule_id = (query.get("rule_id") or [""])[0]
+                    status, payload = admin.get_vision_events(
+                        limit=limit,
+                        offset=offset,
+                        severity=severity,
+                        rule_id=rule_id,
+                    )
+                    self._send_json(status, payload)
+                    return
+
+                if method in ("GET", "HEAD") and path == "/api/vision/snapshot":
+                    status, payload, ctype = admin.get_vision_snapshot()
+                    if ctype == "image/jpeg":
+                        self._send_bytes(status, ctype, payload)
+                    else:
+                        self._send_json(status, payload)
+                    return
+
+                if method == "POST" and path == "/api/vision/arm":
+                    body, err = self._read_json_body()
+                    if err is not None:
+                        self._send_json(err[0], {"ok": False, "error": err[1]})
+                        return
+                    status, payload = admin.handle_vision_arm(body or {})
+                    self._send_json(status, payload)
+                    return
+
+                if method == "POST" and path == "/api/vision/ask":
+                    body, err = self._read_json_body()
+                    if err is not None:
+                        self._send_json(err[0], {"ok": False, "error": err[1]})
+                        return
+                    status, payload = admin.handle_vision_ask(body or {})
+                    self._send_json(status, payload)
+                    return
+
                 if method == "POST" and path in (
                     "/api/test/ha",
                     "/api/test/asr",
                     "/api/test/llm",
+                    "/api/test/realtime",
                     "/api/test/tts",
                     "/api/actions",
                 ):
@@ -282,6 +390,8 @@ class _WebAdminHandler(BaseHTTPRequestHandler):
                         status, payload = admin.handle_test_asr(body or {})
                     elif path == "/api/test/llm":
                         status, payload = admin.handle_test_llm(body or {})
+                    elif path == "/api/test/realtime":
+                        status, payload = admin.handle_test_realtime(body or {})
                     elif path == "/api/test/tts":
                         status, payload = admin.handle_test_tts(body or {})
                     else:
@@ -308,6 +418,12 @@ class _WebAdminHandler(BaseHTTPRequestHandler):
     def do_PUT(self) -> None:
         self._dispatch("PUT")
 
+    def do_PATCH(self) -> None:
+        self._dispatch("PATCH")
+
+    def do_DELETE(self) -> None:
+        self._dispatch("DELETE")
+
 
 class WebAdminServer:
     """Embedded low-overhead Web configuration server for PineaHome."""
@@ -321,6 +437,7 @@ class WebAdminServer:
         picoclaw_dir: Path | str | None = DEFAULT_PICOCLAW_DIR,
         modelbest_dir: Path | str | None = DEFAULT_MODELBEST_CFG_DIR,
         diag_session: Any = None,
+        realtime_connect_fn: Any = None,
     ) -> None:
         self.controller = controller
         ctrl_base = getattr(controller, "base_dir", None) if controller is not None else None
@@ -328,6 +445,17 @@ class WebAdminServer:
         self.picoclaw_dir = picoclaw_dir
         self.modelbest_dir = modelbest_dir
         self.diag_session = diag_session
+        self.realtime_connect_fn = realtime_connect_fn
+        if controller is not None and realtime_connect_fn is not None:
+            agent = getattr(controller, "agent", None)
+            if agent is not None and hasattr(agent, "set_ws_connect"):
+                agent.set_ws_connect(realtime_connect_fn)
+            vlm = getattr(controller, "vlm", None)
+            if vlm is not None:
+                try:
+                    vlm.realtime_connect_fn = realtime_connect_fn
+                except Exception:
+                    pass
 
         if controller is not None:
             init_cfg = controller.cfg
@@ -436,6 +564,8 @@ class WebAdminServer:
                     "led_mode": summary["led_mode"],
                     "screen_awake": summary["screen_awake"],
                     "selected_room": summary["selected_room"],
+                    "active_scene": summary.get("active_scene", ""),
+                    "last_scene_result": summary.get("last_scene_result"),
                     "standby_timeout_s": ctrl.standby_timeout_s,
                 },
                 "vision": summary["vision_status"],
@@ -456,12 +586,22 @@ class WebAdminServer:
                 },
                 "ai": {
                     "model": ctrl.vlm.model,
+                    "protocol": getattr(ctrl.vlm, "protocol", str(ai_cfg.get("protocol", "o5_realtime"))),
+                    "realtime_url": str(ai_cfg.get("realtime_url", "")),
+                    "realtime_enabled": bool((ai_cfg.get("realtime") or {}).get("enabled", True)) if isinstance(ai_cfg.get("realtime"), dict) else True,
+                    "realtime_state": (
+                        ctrl.get_realtime_state()
+                        if hasattr(ctrl, "get_realtime_state")
+                        else "idle"
+                    ),
                     "api_base": ctrl.vlm.api_base,
                     "configured": ctrl.vlm.configured,
                     "auth_mode": ctrl.vlm.auth_mode or ("bearer" if ctrl.vlm.api_key else "unconfigured"),
                     "account": str(ai_cfg.get("account", "")),
                     "calls_today": ctrl.vlm.calls_today(),
                     "daily_budget": ctrl.vlm.daily_budget,
+                    "budget_reserve_pct": ctrl.vlm.budget_reserve_pct,
+                    "capabilities": dict(ctrl.vlm.capabilities),
                     "last_degraded": ctrl.vlm.last_degraded,
                 },
                 "web": {
@@ -495,12 +635,17 @@ class WebAdminServer:
                 "led_mode": "activity",
                 "screen_awake": True,
                 "selected_room": cfg.get("device", {}).get("default_room", "living_room"),
+                "active_scene": "",
+                "last_scene_result": None,
                 "standby_timeout_s": cfg.get("device", {}).get("standby_timeout_s", 120),
             },
             "vision": {
                 "active": False,
                 "mode": "standalone",
                 "fps": 0.0,
+                "arming_mode": str(
+                    (cfg.get("vision", {}).get("monitor", {}) or {}).get("arming_mode", "home")
+                ),
                 "rules": {
                     rid: bool(rc.get("enabled", False))
                     for rid, rc in cfg.get("vision", {}).get("rules", {}).items()
@@ -523,8 +668,15 @@ class WebAdminServer:
             },
             "ai": {
                 "model": ai_cfg.get("model", ""),
+                "protocol": ai_cfg.get("protocol", "o5_realtime"),
+                "realtime_url": ai_cfg.get("realtime_url", ""),
+                "realtime_enabled": bool(((ai_cfg.get("realtime") or {}).get("enabled", True))),
+                "realtime_state": "idle",
                 "api_base": ai_cfg.get("api_base", ""),
-                "configured": bool(ai_cfg.get("api_base") and (ai_cfg.get("api_key") or ai_cfg.get("auth_mode") == "modelbest_devsig")),
+                "configured": bool(
+                    (ai_cfg.get("realtime_url") or ai_cfg.get("api_base"))
+                    and (ai_cfg.get("api_key") or ai_cfg.get("auth_mode") == "modelbest_devsig")
+                ),
                 "auth_mode": ai_cfg.get("auth_mode", ""),
                 "account": ai_cfg.get("account", ""),
                 "calls_today": 0,
@@ -673,15 +825,72 @@ class WebAdminServer:
         )
         return HTTPStatus.OK, res
 
+    def _probe_o5_fields(self, body: dict[str, Any], ai_cfg: dict[str, Any]) -> dict[str, Any]:
+        rt_cfg = ai_cfg.get("realtime") if isinstance(ai_cfg.get("realtime"), dict) else {}
+        api_key = self._resolve_draft_secret(body, "api_key", "ai", "api_key", "clear_api_key")
+        signer = None
+        if self.controller is not None and not api_key:
+            signer = getattr(getattr(self.controller, "vlm", None), "device_signer", None)
+        raw_timeout = body.get("timeout_s")
+        if raw_timeout in (None, ""):
+            timeout_s = float(ai_cfg.get("timeout_s", 12.0) or 12.0)
+        else:
+            try:
+                timeout_s = float(raw_timeout)
+            except (TypeError, ValueError):
+                raise ValueError("timeout_s must be a number")
+        return {
+            "realtime_url": str(body.get("realtime_url") or ai_cfg.get("realtime_url") or "").strip(),
+            "api_base": str(body.get("api_base") or ai_cfg.get("api_base") or "").strip(),
+            "model": str(body.get("model") or ai_cfg.get("model") or "MiniCPM-o-5.0").strip(),
+            "api_key": api_key,
+            "auth_mode": str(ai_cfg.get("auth_mode", "") or "").strip(),
+            "device_signer": signer,
+            "timeout_s": timeout_s,
+            "probe_vision": bool(body.get("probe_vision")),
+            "protocol_version": str(
+                body.get("protocol_version") or rt_cfg.get("protocol_version", "5") or "5"
+            ),
+            "omni_mode": str(body.get("omni_mode") or rt_cfg.get("omni_mode", "video") or "video"),
+            "voice": str(body.get("voice") or rt_cfg.get("voice", "") or ""),
+            "connect_fn": self.realtime_connect_fn,
+        }
+
+    def handle_test_realtime(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        cfg = self.get_effective_config()
+        ai_cfg = cfg.get("ai", {}) if isinstance(cfg, dict) else {}
+        try:
+            fields = self._probe_o5_fields(body, ai_cfg)
+        except (TypeError, ValueError) as exc:
+            return HTTPStatus.BAD_REQUEST, {"ok": False, "error": f"Invalid timeout_s: {exc}"}
+        res = probe_o5_realtime(**fields)
+        return HTTPStatus.OK, res
+
     def handle_test_llm(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         cfg = self.get_effective_config()
         ai_cfg = cfg.get("ai", {})
+        protocol = str(
+            body.get("protocol") or ai_cfg.get("protocol", "o5_realtime") or "o5_realtime"
+        ).strip().lower()
+        if protocol == "o5_realtime":
+            try:
+                fields = self._probe_o5_fields(body, ai_cfg)
+            except (TypeError, ValueError) as exc:
+                return HTTPStatus.BAD_REQUEST, {"ok": False, "error": f"Invalid timeout_s: {exc}"}
+            res = probe_o5_realtime(**fields)
+            return HTTPStatus.OK, res
         api_base = str(body.get("api_base") or ai_cfg.get("api_base", "")).strip()
         model = str(body.get("model") or ai_cfg.get("model", "MiniCPM-V-4.7-35B-A3B")).strip()
-        timeout_s = float(body.get("timeout_s") or ai_cfg.get("timeout_s", 12.0))
+        try:
+            timeout_s = float(body.get("timeout_s") or ai_cfg.get("timeout_s", 12.0))
+        except (TypeError, ValueError):
+            return HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Invalid timeout_s: timeout_s must be a number"}
         api_key = self._resolve_draft_secret(body, "api_key", "ai", "api_key", "clear_api_key")
         auth_mode = str(ai_cfg.get("auth_mode", "")).strip()
         signer = self.controller.vlm.device_signer if (self.controller is not None and not api_key) else None
+        caps = body.get("capabilities")
+        if not isinstance(caps, dict):
+            caps = ai_cfg.get("capabilities") if isinstance(ai_cfg.get("capabilities"), dict) else None
         res = test_llm_connection(
             api_base=api_base,
             api_key=api_key,
@@ -690,6 +899,8 @@ class WebAdminServer:
             device_signer=signer,
             timeout_s=timeout_s,
             session=self.diag_session,
+            probe_vision=bool(body.get("probe_vision")),
+            capabilities=caps,
         )
         return HTTPStatus.OK, res
 
@@ -716,6 +927,187 @@ class WebAdminServer:
                 "message": "已向音箱发送测试播报" if res.get("ok") else str(res.get("error") or "播报失败"),
             }
         return HTTPStatus.BAD_REQUEST, {"ok": False, "error": f"Unsupported TTS test mode: {mode}"}
+
+    def get_vision_context(self) -> tuple[int, dict[str, Any]]:
+        cfg = self.get_effective_config()
+        v_cfg = cfg.get("vision", {})
+        privacy_cfg = v_cfg.get("privacy", {}) if isinstance(v_cfg, dict) else {}
+        if self.controller is not None:
+            ctx = self.controller.vision.context_snapshot()
+            ctx["ok"] = True
+        else:
+            monitor_cfg = v_cfg.get("monitor", {}) if isinstance(v_cfg, dict) else {}
+            arming = str((monitor_cfg or {}).get("arming_mode", "home") or "home").strip().lower()
+            ai_cfg = cfg.get("ai", {})
+            budget = int(ai_cfg.get("daily_vlm_budget", 100))
+            ctx = {
+                "ok": True,
+                "privacy_mode": False,
+                "arming_mode": arming,
+                "active": False,
+                "mode": "standalone",
+                "fps": 0.0,
+                "person_present": False,
+                "pet_present": False,
+                "motion_score": 0.0,
+                "mean_luma": 0.0,
+                "luma_delta": 0.0,
+                "motion_triggered": False,
+                "motion_settled": False,
+                "last_summary": "",
+                "last_vlm_summary": "",
+                "last_event_ts": 0.0,
+                "frame_ring": {"count": 0, "total_bytes": 0},
+                "vlm_calls_today": 0,
+                "vlm_budget": budget,
+                "budget_remaining": budget,
+                "budget_reserve_pct": int(ai_cfg.get("budget_reserve_pct", 20)),
+                "rules": {
+                    rid: bool(rc.get("enabled", False))
+                    for rid, rc in v_cfg.get("rules", {}).items()
+                },
+                "privacy_masks": list((privacy_cfg or {}).get("privacy_masks", [])),
+            }
+        ctx["privacy"] = {
+            "cloud_upload_policy": str((privacy_cfg or {}).get("cloud_upload_policy", "by_mode")),
+            "mode_upload_policy": dict((privacy_cfg or {}).get("mode_upload_policy", {})),
+            "require_web_auth_for_media": bool((privacy_cfg or {}).get("require_web_auth_for_media", True)),
+        }
+        ctx["web_auth_configured"] = bool(self.auth_token)
+        return HTTPStatus.OK, ctx
+
+    def get_vision_events(
+        self,
+        limit: int = 30,
+        offset: int = 0,
+        severity: str = "",
+        rule_id: str = "",
+    ) -> tuple[int, dict[str, Any]]:
+        if self.controller is None or getattr(self.controller, "event_store", None) is None:
+            return HTTPStatus.OK, {
+                "ok": True,
+                "events": [],
+                "count": 0,
+                "limit": limit,
+                "offset": offset,
+            }
+        events = self.controller.event_store.list_events(
+            limit=limit,
+            offset=offset,
+            severity=severity or None,
+            rule_id=rule_id or None,
+        )
+        return HTTPStatus.OK, {
+            "ok": True,
+            "events": events,
+            "count": len(events),
+            "limit": max(1, min(500, int(limit))),
+            "offset": max(0, int(offset)),
+        }
+
+    def handle_vision_arm(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        mode = str(body.get("arming_mode") or body.get("mode") or "").strip().lower()
+        if mode not in VALID_ARMING_MODES:
+            return HTTPStatus.BAD_REQUEST, {
+                "ok": False,
+                "error": f"arming_mode must be one of {sorted(VALID_ARMING_MODES)}",
+            }
+        if self.controller is not None:
+            try:
+                applied = self.controller.set_arming_mode(mode)
+            except ValueError as exc:
+                return HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)}
+            return HTTPStatus.OK, {"ok": True, "arming_mode": applied}
+        with self._cfg_lock:
+            self._standalone_cfg.setdefault("vision", {}).setdefault("monitor", {})[
+                "arming_mode"
+            ] = mode
+        return HTTPStatus.OK, {"ok": True, "arming_mode": mode, "standalone": True}
+
+    def handle_vision_ask(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        question = str(
+            body.get("question")
+            or body.get("query")
+            or body.get("prompt")
+            or body.get("text")
+            or ""
+        ).strip()
+        if not question:
+            return HTTPStatus.BAD_REQUEST, {"ok": False, "error": "question is required"}
+        if self.controller is None:
+            return HTTPStatus.BAD_REQUEST, {
+                "ok": False,
+                "error": "Standalone mode cannot run vision Q&A",
+            }
+        ctrl = self.controller
+        cfg = self.get_effective_config()
+        snap = ctrl.store.snapshot()
+        arming_mode = str(
+            (snap.get("vision_status") or {}).get("arming_mode")
+            or (cfg.get("vision", {}).get("monitor", {}) or {}).get("arming_mode", "home")
+            or "home"
+        ).strip().lower()
+        allowed, reason = is_cloud_upload_allowed(
+            getattr(ctrl.vlm, "policy_url", "") or ctrl.vlm.api_base,
+            cfg,
+            arming_mode,
+            "qa",
+        )
+        protocol = str(
+            (cfg.get("ai") or {}).get("protocol", "o5_realtime") or "o5_realtime"
+        ).strip().lower()
+        try:
+            res = ctrl.agent.handle_text(question)
+        except Exception as exc:
+            return HTTPStatus.BAD_GATEWAY, {"ok": False, "error": f"环境问答失败: {exc}"}
+        return HTTPStatus.OK, {
+            "ok": True,
+            "reply": res.reply,
+            "handled": bool(res.handled),
+            "mode": res.mode,
+            "protocol": protocol,
+            "cloud_route": "o5_realtime_ws" if protocol == "o5_realtime" else "http_chat_completions",
+            "actions": list(res.actions or []),
+            "needs_confirmation": bool(res.needs_confirmation),
+            "arming_mode": arming_mode,
+            "cloud_upload_allowed": allowed,
+            "cloud_policy_reason": reason,
+            "budget_remaining": ctrl.vlm.budget_remaining(),
+        }
+
+    def get_vision_snapshot(self) -> tuple[int, Any, str]:
+        cfg = self.get_effective_config()
+        privacy_cfg = cfg.get("vision", {}).get("privacy", {})
+        require_auth = bool((privacy_cfg or {}).get("require_web_auth_for_media", True))
+        if require_auth and not self.auth_token:
+            return (
+                HTTPStatus.FORBIDDEN,
+                {
+                    "ok": False,
+                    "error": "未配置 web.auth_token，已禁止通过网页读取摄像头画面",
+                },
+                "application/json",
+            )
+        if self.controller is None:
+            return (
+                HTTPStatus.SERVICE_UNAVAILABLE,
+                {"ok": False, "error": "独立预览模式无实时摄像头画面"},
+                "application/json",
+            )
+        if bool(self.controller.store.snapshot().get("privacy_mode", False)):
+            return (
+                HTTPStatus.FORBIDDEN,
+                {"ok": False, "error": "隐私模式已开启，摄像头画面不可用"},
+                "application/json",
+            )
+        jpeg = self.controller.vision.capture_sanitized_jpeg(apply_masks=True)
+        if not jpeg:
+            return (
+                HTTPStatus.SERVICE_UNAVAILABLE,
+                {"ok": False, "error": "当前无可用的摄像头画面"},
+                "application/json",
+            )
+        return HTTPStatus.OK, jpeg, "image/jpeg"
 
     def handle_action(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         action = str(body.get("action") or "").strip()
@@ -750,6 +1142,12 @@ class WebAdminServer:
                 return HTTPStatus.BAD_REQUEST, {"ok": False, "error": f"Unknown rule_id: {rid}"}
             ctrl.handle_action("toggle_rule", rid)
             return HTTPStatus.OK, {"ok": True, "rule_id": rid, "enabled": ctrl.rules.is_rule_enabled(rid)}
+        if action == "trigger_scene":
+            scene_id = str(body.get("scene_id") or "").strip()
+            if not scene_id or not scene_id.startswith("scene."):
+                return HTTPStatus.BAD_REQUEST, {"ok": False, "error": "scene_id must start with 'scene.'"}
+            res = ctrl.trigger_scene(scene_id, source="web")
+            return HTTPStatus.OK, res
         if action == "refresh_ha":
             ctrl.handle_action("refresh_ha", None)
             return HTTPStatus.OK, {"ok": True, "message": "已发起 Home Assistant 状态刷新"}
