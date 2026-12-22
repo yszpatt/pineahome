@@ -191,6 +191,8 @@ class AudioArbiter:
         self._playback_lock = threading.Lock()
         self._duplex_active = False
         self._duplex_on_preempt: Callable[[], None] | None = None
+        self._duplex_released = threading.Event()
+        self._duplex_released.set()
         self._active_priority = -1
         self._active_cancel: threading.Event | None = None
         self._active_proc: Any = None
@@ -225,10 +227,14 @@ class AudioArbiter:
         if proc is not None:
             _stop_proc(proc)
         acquired = self._playback_lock.acquire(timeout=max(0.0, float(wait_timeout_s)))
-        with self._state_lock:
-            self._duplex_active = True
-            self._duplex_on_preempt = on_preempt
-        if acquired:
+        if not acquired:
+            return False
+        try:
+            with self._state_lock:
+                self._duplex_active = True
+                self._duplex_on_preempt = on_preempt
+                self._duplex_released.clear()
+        finally:
             self._playback_lock.release()
         return True
 
@@ -236,12 +242,14 @@ class AudioArbiter:
         with self._state_lock:
             self._duplex_active = False
             self._duplex_on_preempt = None
+            self._duplex_released.set()
 
     def request_playback(
         self,
         priority: int | str = 0,
         preempt: bool = False,
         wait_timeout_s: float = 0.0,
+        duplex_wait_timeout_s: float = 0.5,
     ) -> tuple[bool, threading.Event | None]:
         rank = _priority_rank(priority)
         with self._state_lock:
@@ -251,9 +259,13 @@ class AudioArbiter:
             cur_proc = self._active_proc
 
         if duplex_on:
-            if rank <= 0 and not preempt:
+            # Only priority > 0 (warning/alert/urgent) may preempt an active duplex session.
+            if rank <= 0:
                 return False, None
             self.preempt_duplex()
+            if not self._duplex_released.wait(timeout=max(0.0, float(duplex_wait_timeout_s))):
+                logger.warning("Timed out waiting for duplex audio release before urgent playback")
+                return False, None
 
         want_preempt = bool(preempt) and rank > cur_prio
         if want_preempt and cur_cancel is not None:
@@ -335,7 +347,18 @@ class AudioManager:
         self._dac_unavailable = False
         self.arbiter = AudioArbiter()
         self._lock = threading.Lock()
-        self.busy = False
+        self._busy_lock = threading.Lock()
+        self._busy = False
+
+    @property
+    def busy(self) -> bool:
+        with self._busy_lock:
+            return self._busy
+
+    @busy.setter
+    def busy(self, value: bool) -> None:
+        with self._busy_lock:
+            self._busy = bool(value)
 
     def apply_config(self, cfg: dict[str, Any]) -> None:
         """Hot-reload audio capture timings, local speaker gain, and mixer preferences."""

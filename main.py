@@ -784,7 +784,10 @@ class PineaHomeController:
                     phase="listening", mode="legacy", degraded=True, error="",
                     transcript="", reply="实时对话不可用，已切换本地语音",
                 )
-            self.store.update_voice(mode="legacy", phase="listening", error="")
+            else:
+                self.store.update_voice(
+                    mode="legacy", phase="listening", degraded=False, status="", error=""
+                )
             self.audio.play_tone("start")
             pytime.sleep(0.06)
             pcm = self.audio.record_utterance(

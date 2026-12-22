@@ -215,8 +215,20 @@ req_s = Request(signed_s.url, data=signed_s.body, method='POST', headers=hdrs)
 buf = bytearray()
 first_ms = 0.0
 done = False
+max_buf_bytes = 4 * 1024 * 1024
+max_line_bytes = 1024 * 1024
+deadline = t1 + 15.0
 with opener.open(req_s, timeout=15) as resp:
-    for raw in resp:
+    while True:
+        if time.monotonic() >= deadline:
+            break
+        raw = resp.readline(max_line_bytes + 1)
+        if not raw:
+            break
+        if len(raw) > max_line_bytes:
+            out['ok'] = False
+            out['error'] = 'sse_line_too_long'
+            break
         line = raw.decode('utf-8', errors='replace').strip()
         if not line.startswith('data:'):
             continue
@@ -231,6 +243,10 @@ with opener.open(req_s, timeout=15) as resp:
             chunk = base64.b64decode(ev.get('audio') or ev.get('delta') or '', validate=True)
             if not buf and chunk:
                 first_ms = round((time.monotonic() - t1) * 1000.0, 1)
+            if len(buf) + len(chunk) > max_buf_bytes:
+                out['ok'] = False
+                out['error'] = 'sse_buffer_exceeded'
+                break
             buf.extend(chunk)
 out['voxcpm_done'] = done
 out['voxcpm_first_ms'] = first_ms

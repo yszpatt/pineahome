@@ -392,6 +392,8 @@ class VisionAskRoutingRegressionTests(unittest.TestCase):
         for model_id in (
             "MiniCPM-o-5.5",
             "minicpm-o-5.5",
+            "modelbest/MiniCPM-o-5.5",
+            "models/minicpm-o-5.0",
             "MiniCPM-o-5.0",
             "minicpm-o-5.0",
             "minicpm-o5-realtime",
@@ -419,6 +421,18 @@ class VisionAskRoutingRegressionTests(unittest.TestCase):
             cfg_ok, MagicMock(), StateStore(cfg_ok), session=MagicMock()
         )
         self.assertEqual(agent_ok._safe_http_model(), "MiniCPM-V-4.7-35B-A3B")
+        cfg_ok_pref = _base_cfg(
+            {
+                "ai": {
+                    "protocol": "chat_completions",
+                    "model": "modelbest/MiniCPM-V-4.7-35B-A3B",
+                }
+            }
+        )
+        agent_ok_pref = VoiceIntentAgent(
+            cfg_ok_pref, MagicMock(), StateStore(cfg_ok_pref), session=MagicMock()
+        )
+        self.assertEqual(agent_ok_pref._safe_http_model(), "modelbest/MiniCPM-V-4.7-35B-A3B")
 
 
 class DuplexAudioRegressionTests(unittest.TestCase):

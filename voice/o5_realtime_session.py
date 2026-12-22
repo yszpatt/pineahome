@@ -420,6 +420,7 @@ class O5RealtimeSession:
         self._stop_event = threading.Event()
         self._external_stop = False
         self._last_connect_exc: BaseException | None = None
+        self._attempt_can_retry = False
         self._thread: threading.Thread | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
         self._async_stop: asyncio.Event | None = None
@@ -755,7 +756,15 @@ class O5RealtimeSession:
                     except Exception as exc:
                         if not self.was_ready:
                             self._last_connect_exc = exc
-                            self._mark_failure("connection_lost", str(exc))
+                            if (
+                                self._attempt_can_retry
+                                and not self._external_stop
+                                and _is_transient_ws_error(exc, "")
+                            ):
+                                safe_err = _redact_secret_text(exc, str(_ai_cfg(self.cfg).get("api_key", "") or ""))
+                                logger.warning("o5 realtime transient recv setup failure: %s; will retry", safe_err)
+                            else:
+                                self._mark_failure("connection_lost", str(exc))
                         self._request_async_stop("connection_closed")
                         return
                 stop_waiter = asyncio.ensure_future(self._async_stop.wait()) if self._async_stop else None
@@ -778,7 +787,15 @@ class O5RealtimeSession:
                         recv_task = None
                         if not self.was_ready:
                             self._last_connect_exc = exc
-                            self._mark_failure("handshake_failed", str(exc))
+                            if (
+                                self._attempt_can_retry
+                                and not self._external_stop
+                                and _is_transient_ws_error(exc, "")
+                            ):
+                                safe_err = _redact_secret_text(exc, str(_ai_cfg(self.cfg).get("api_key", "") or ""))
+                                logger.warning("o5 realtime transient handshake disconnect: %s; will retry", safe_err)
+                            else:
+                                self._mark_failure("handshake_failed", str(exc))
                         self._request_async_stop("connection_closed")
                         return
                     recv_task = None
@@ -1092,6 +1109,7 @@ class O5RealtimeSession:
         try:
             for attempt in range(max_attempts):
                 self._last_connect_exc = None
+                self._attempt_can_retry = (attempt + 1 < max_attempts)
                 try:
                     ws_url, headers, auth_label, pv = resolve_o5_ws_target(
                         self.cfg, device_signer=self.device_signer
@@ -1155,16 +1173,15 @@ class O5RealtimeSession:
                                 w.cancel()
                     if ready_wait not in done_r:
                         if stop_wait in done_r:
-                            if self.outcome == "failed":
-                                if (
-                                    not self._external_stop
-                                    and not self.was_ready
-                                    and attempt + 1 < max_attempts
-                                    and _is_transient_ws_error(self._last_connect_exc, self.error_code)
-                                ):
-                                    retry_next = True
-                                else:
-                                    return
+                            if (
+                                not self._external_stop
+                                and not self.was_ready
+                                and attempt + 1 < max_attempts
+                                and _is_transient_ws_error(self._last_connect_exc, self.error_code)
+                            ):
+                                retry_next = True
+                            elif self.outcome == "failed":
+                                return
                             elif not self.was_ready:
                                 self._mark_failure("handshake_failed", self.last_error or "建连握手失败")
                                 self.outcome = "failed"
@@ -1172,14 +1189,20 @@ class O5RealtimeSession:
                             else:
                                 return
                         else:
-                            self._mark_failure("handshake_timeout", "等待 session.created 超时")
-                            self.outcome = "failed"
                             if not self._external_stop and attempt + 1 < max_attempts:
+                                logger.warning(
+                                    "o5 realtime handshake timeout (attempt %d/%d); retrying once",
+                                    attempt + 1,
+                                    max_attempts,
+                                )
                                 retry_next = True
                             else:
+                                self._mark_failure("handshake_timeout", "等待 session.created 超时")
+                                self.outcome = "failed"
                                 self._request_async_stop("handshake_timeout")
                                 return
                     if not retry_next:
+                        self._attempt_can_retry = False
                         if self.outcome == "failed" or self._stop_requested_async():
                             if not self.outcome:
                                 self.outcome = "failed"

@@ -127,10 +127,15 @@ for item in items:
             "latency_ms": round((time.monotonic() - t0) * 1000.0, 1),
         }, ensure_ascii=False), flush=True)
     except Exception as exc:
+        import re as _re
+        msg = str(exc)
+        msg = _re.sub(r'(?i)\bBearer\s+[A-Za-z0-9._~+/=-]+', 'Bearer ***', msg)
+        msg = _re.sub(r'\bsk-[A-Za-z0-9._-]{4,}', 'sk-***', msg)
+        msg = _re.sub(r'(?i)\b(Signature(?:-Input)?\s*[=:]\s*)[^\s,;]+', r'\1***', msg)
         print(json.dumps({
             "ok": False,
             "id": pid,
-            "error": type(exc).__name__ + ": " + str(exc)[:120],
+            "error": type(exc).__name__ + ": " + msg[:120],
         }, ensure_ascii=False), flush=True)
 """
 

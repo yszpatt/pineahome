@@ -389,12 +389,13 @@ class O5CodecTests(unittest.TestCase):
         self.assertEqual(ev_zero.source_format, "f32le")
         self.assertEqual(len(ev_zero.pcm16), 48000)
 
-        # Smooth 48000B PCM16 sine wave must remain decoded as pcm16.
+        # Smooth 48000B PCM16 sine wave on a fresh auto codec must remain decoded as pcm16.
         pcm_sine = struct.pack(
             "<24000h",
             *(int(12000 * math.sin(2.0 * math.pi * 440.0 * i / 24000.0)) for i in range(24000)),
         )
-        ev_pcm = codec.parse_server_event(
+        codec_pcm_auto = O5ProtocolCodec("5", audio_output_format="auto")
+        ev_pcm = codec_pcm_auto.parse_server_event(
             {
                 "type": "response.output.delta",
                 "kind": "audio",
@@ -468,6 +469,56 @@ class O5CodecTests(unittest.TestCase):
         )
         self.assertIsInstance(err_f32_len, ErrorEvent)
         self.assertEqual(err_f32_len.code, "invalid_audio")
+
+    def test_single_nan_sticky_silence_0x3c00_and_stateful_upsample(self) -> None:
+        import math
+        from core.o5_protocol import upsample_2x_pcm16
+
+        # Single NaN inside a 24kHz f32le waveform must still decode as f32le with NaN -> 0.
+        codec = O5ProtocolCodec("5", audio_output_format="auto")
+        samples = [0.05 * math.sin(2.0 * math.pi * 440.0 * i / 24000.0) for i in range(1200)]
+        samples[100] = float("nan")
+        raw_nan = struct.pack(f"<{len(samples)}f", *samples)
+        ev_nan = codec.parse_server_event(
+            {"type": "response.output.delta", "kind": "audio", "audio": base64.b64encode(raw_nan).decode()}
+        )
+        self.assertIsInstance(ev_nan, AudioDeltaEvent)
+        self.assertEqual(ev_nan.source_format, "f32le")
+        pcm_nan = struct.unpack(f"<{len(samples)}h", ev_nan.pcm16)
+        self.assertEqual(pcm_nan[100], 0)
+        self.assertGreater(max(abs(v) for v in pcm_nan), 500)
+
+        # Sticky format: subsequent 4800B all-zero silence frame stays f32le -> 2400B PCM16.
+        ev_sil = codec.parse_server_event(
+            {"type": "response.output.delta", "kind": "audio", "audio": base64.b64encode(b"\x00" * 4800).decode()}
+        )
+        self.assertIsInstance(ev_sil, AudioDeltaEvent)
+        self.assertEqual(ev_sil.source_format, "f32le")
+        self.assertEqual(len(ev_sil.pcm16), 2400)
+
+        # codec.reset() clears sticky latch.
+        codec.reset()
+        self.assertEqual(codec._detected_audio_format, "")
+
+        # 0x3C00 constant/smooth PCM16 (4800B and 96000B) must NOT be misclassified as f32le.
+        for nbytes in (4800, 96000):
+            raw_3c00 = struct.pack(f"<{nbytes // 2}h", *([0x3C00] * (nbytes // 2)))
+            codec_3c = O5ProtocolCodec("5", audio_output_format="auto")
+            ev_3c = codec_3c.parse_server_event(
+                {"type": "response.output.delta", "kind": "audio", "audio": base64.b64encode(raw_3c00).decode()}
+            )
+            self.assertIsInstance(ev_3c, AudioDeltaEvent)
+            self.assertEqual(ev_3c.source_format, "pcm16")
+            self.assertEqual(ev_3c.pcm16, raw_3c00)
+
+        # Stateful 2x upsampling preserves smooth midpoint across chunk boundaries.
+        c1 = struct.pack("<2h", 100, 200)
+        c2 = struct.pack("<2h", 400, 600)
+        up1, state1 = upsample_2x_pcm16(c1, prev_sample=None)
+        up2, state2 = upsample_2x_pcm16(c2, prev_sample=state1)
+        self.assertEqual(struct.unpack("<4h", up1), (100, 100, 150, 200))
+        self.assertEqual(struct.unpack("<4h", up2), (300, 400, 500, 600))
+        self.assertEqual(state2, 600)
 
     def test_placeholder_jpeg_is_valid_marker_bytes(self) -> None:
         self.assertTrue(PLACEHOLDER_JPEG_BYTES.startswith(b"\xff\xd8"))

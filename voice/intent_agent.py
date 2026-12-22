@@ -120,11 +120,17 @@ class VoiceIntentAgent:
         cand = self.fallback_http_model if self.protocol == "o5_realtime" else self.model
         text = str(cand or "").strip()
         low = text.lower()
+        leaf = low.rsplit("/", 1)[-1]
+        blocked_exact = ("minicpm-o-5.5", "minicpm-o-5.0", "minicpm-o5-realtime")
         if (
             not text
-            or low in ("minicpm-o-5.5", "minicpm-o-5.0", "minicpm-o5-realtime")
+            or not leaf
+            or low in blocked_exact
+            or leaf in blocked_exact
             or low.startswith("minicpm-o-5.")
+            or leaf.startswith("minicpm-o-5.")
             or low.endswith("-realtime")
+            or leaf.endswith("-realtime")
         ):
             return ""
         return text

@@ -11,6 +11,7 @@ import base64
 import binascii
 from dataclasses import dataclass, field
 import http.client
+import inspect
 import json
 import logging
 import re
@@ -29,6 +30,8 @@ DEFAULT_VOXCPM_URL = "https://api.modelbest.cn/v1/audio/speech"
 DEFAULT_VOXCPM_MODEL = "VoxCPM2"
 MAX_REF_AUDIO_BYTES = 5 * 1024 * 1024
 MAX_OUTPUT_AUDIO_BYTES = 16 * 1024 * 1024
+MAX_SSE_LINE_BYTES = 2 * 1024 * 1024
+_STREAM_CHUNK_BYTES = 16384
 
 _REDACT_BEARER_RE = re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]+")
 _REDACT_SK_RE = re.compile(r"\bsk-[A-Za-z0-9._-]{4,}")
@@ -201,11 +204,36 @@ def _derive_speech_url(cfg: dict[str, Any] | None) -> str:
     return f"{api_base}/audio/speech"
 
 
+def _read_audio_chunks(
+    chunk_iter: Any,
+    *,
+    t0: float,
+    deadline: float | None = None,
+) -> tuple[bytes, float, dict[str, Any]]:
+    chunks = bytearray()
+    first_chunk_ms = 0.0
+    for raw_chunk in chunk_iter:
+        if deadline is not None and time.monotonic() >= deadline:
+            raise VoxCPMError("VoxCPM2 audio stream timed out", code="timeout")
+        if not raw_chunk:
+            continue
+        piece = bytes(raw_chunk)
+        if not chunks and piece:
+            first_chunk_ms = round((time.monotonic() - t0) * 1000.0, 1)
+        if len(chunks) + len(piece) > MAX_OUTPUT_AUDIO_BYTES:
+            raise VoxCPMError("VoxCPM2 audio exceeds maximum allowed size", code="output_too_large")
+        chunks.extend(piece)
+    if len(chunks) < 12:
+        raise VoxCPMError("VoxCPM2 audio response is empty", code="empty_audio")
+    return bytes(chunks), first_chunk_ms, {}
+
+
 def _consume_sse_lines(
     line_iter: Any,
     *,
     t0: float,
     secret_key: str,
+    deadline: float | None = None,
 ) -> tuple[bytes, float, dict[str, Any]]:
     chunks = bytearray()
     first_chunk_ms = 0.0
@@ -213,12 +241,19 @@ def _consume_sse_lines(
     usage: dict[str, Any] = {}
 
     for raw_line in line_iter:
+        if deadline is not None and time.monotonic() >= deadline:
+            raise VoxCPMError("VoxCPM2 SSE stream timed out", code="timeout")
         if raw_line is None:
             continue
         if isinstance(raw_line, (bytes, bytearray)):
+            if len(raw_line) > MAX_SSE_LINE_BYTES:
+                raise VoxCPMError("VoxCPM2 SSE line exceeds maximum allowed length", code="line_too_long")
             line = raw_line.decode("utf-8", errors="replace").strip()
         else:
-            line = str(raw_line).strip()
+            text_line = str(raw_line)
+            if len(text_line) > MAX_SSE_LINE_BYTES:
+                raise VoxCPMError("VoxCPM2 SSE line exceeds maximum allowed length", code="line_too_long")
+            line = text_line.strip()
         if not line or line.startswith(":"):
             continue
         if not line.startswith("data:"):
@@ -397,6 +432,7 @@ class VoxCPMClient:
         timeout_s: float,
         t0: float,
     ) -> tuple[bytes, float, dict[str, Any]]:
+        deadline = t0 + max(1.0, float(timeout_s))
         resp = self.session.post(
             url,
             data=body,
@@ -418,17 +454,54 @@ class VoxCPMClient:
             resp_headers = getattr(resp, "headers", {}) or {}
             ctype = str(resp_headers.get("Content-Type") or resp_headers.get("content-type") or "").lower()
             if ctype.startswith("audio/"):
+                iter_content = getattr(resp, "iter_content", None)
+                if callable(iter_content):
+                    return _read_audio_chunks(
+                        iter_content(chunk_size=_STREAM_CHUNK_BYTES),
+                        t0=t0,
+                        deadline=deadline,
+                    )
+                read_fn = getattr(resp, "read", None)
+                if callable(read_fn):
+                    def _gen_read():
+                        while True:
+                            piece = read_fn(_STREAM_CHUNK_BYTES)
+                            if not piece:
+                                break
+                            yield piece
+                    return _read_audio_chunks(_gen_read(), t0=t0, deadline=deadline)
                 raw_content = bytes(getattr(resp, "content", b""))
                 if len(raw_content) > MAX_OUTPUT_AUDIO_BYTES:
                     raise VoxCPMError("VoxCPM2 audio exceeds maximum allowed size", code="output_too_large")
                 return raw_content, round((time.monotonic() - t0) * 1000.0, 1), {}
             iter_lines = getattr(resp, "iter_lines", None)
             if callable(iter_lines):
-                return _consume_sse_lines(iter_lines(), t0=t0, secret_key=self.api_key)
+                use_chunk_kw = False
+                try:
+                    sig = inspect.signature(iter_lines)
+                    use_chunk_kw = "chunk_size" in sig.parameters or any(
+                        p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+                    )
+                except (TypeError, ValueError):
+                    use_chunk_kw = False
+                lines_obj = iter_lines(chunk_size=_STREAM_CHUNK_BYTES) if use_chunk_kw else iter_lines()
+                return _consume_sse_lines(
+                    lines_obj,
+                    t0=t0,
+                    secret_key=self.api_key,
+                    deadline=deadline,
+                )
             raw_content = bytes(getattr(resp, "content", b""))
             if raw_content.startswith(b"RIFF"):
+                if len(raw_content) > MAX_OUTPUT_AUDIO_BYTES:
+                    raise VoxCPMError("VoxCPM2 audio exceeds maximum allowed size", code="output_too_large")
                 return raw_content, round((time.monotonic() - t0) * 1000.0, 1), {}
-            return _consume_sse_lines(raw_content.splitlines(), t0=t0, secret_key=self.api_key)
+            return _consume_sse_lines(
+                raw_content.splitlines(),
+                t0=t0,
+                secret_key=self.api_key,
+                deadline=deadline,
+            )
         finally:
             close_fn = getattr(resp, "close", None)
             if callable(close_fn):
@@ -446,6 +519,7 @@ class VoxCPMClient:
         t0: float,
     ) -> tuple[bytes, float, dict[str, Any]]:
         assert self.opener is not None
+        deadline = t0 + max(1.0, float(timeout_s))
         req = Request(url, data=body, method="POST", headers=headers)
         with self.opener(req, timeout=timeout_s) as resp:
             status = int(getattr(resp, "status", 200))
@@ -456,11 +530,19 @@ class VoxCPMClient:
             hdrs = getattr(resp, "headers", {}) or {}
             ctype = str(hdrs.get("Content-Type") or "").lower()
             if ctype.startswith("audio/"):
-                raw_audio = bytes(resp.read(MAX_OUTPUT_AUDIO_BYTES + 1))
-                if len(raw_audio) > MAX_OUTPUT_AUDIO_BYTES:
-                    raise VoxCPMError("VoxCPM2 audio exceeds maximum allowed size", code="output_too_large")
-                return raw_audio, round((time.monotonic() - t0) * 1000.0, 1), {}
-            return _consume_sse_lines(resp, t0=t0, secret_key=self.api_key)
+                def _gen_opener_chunks():
+                    while True:
+                        piece = resp.read(_STREAM_CHUNK_BYTES)
+                        if not piece:
+                            break
+                        yield piece
+                return _read_audio_chunks(_gen_opener_chunks(), t0=t0, deadline=deadline)
+            return _consume_sse_lines(
+                resp,
+                t0=t0,
+                secret_key=self.api_key,
+                deadline=deadline,
+            )
 
     def _post_with_http_client(
         self,
@@ -470,6 +552,7 @@ class VoxCPMClient:
         timeout_s: float,
         t0: float,
     ) -> tuple[bytes, float, dict[str, Any]]:
+        deadline = t0 + max(1.0, float(timeout_s))
         parts = urlsplit(url)
         scheme = parts.scheme.lower()
         if scheme not in ("http", "https") or not parts.hostname:
@@ -496,19 +579,34 @@ class VoxCPMClient:
                 )
             ctype = str(resp.getheader("Content-Type") or "").lower()
             if ctype.startswith("audio/"):
-                raw_audio = resp.read(MAX_OUTPUT_AUDIO_BYTES + 1)
-                if len(raw_audio) > MAX_OUTPUT_AUDIO_BYTES:
-                    raise VoxCPMError("VoxCPM2 audio exceeds maximum allowed size", code="output_too_large")
-                return bytes(raw_audio), round((time.monotonic() - t0) * 1000.0, 1), {}
+                def _gen_http_chunks():
+                    while True:
+                        piece = resp.read(_STREAM_CHUNK_BYTES)
+                        if not piece:
+                            break
+                        yield piece
+                return _read_audio_chunks(_gen_http_chunks(), t0=t0, deadline=deadline)
 
             def _lines():
                 while True:
-                    line = resp.readline(1024 * 1024)
+                    if time.monotonic() >= deadline:
+                        raise VoxCPMError("VoxCPM2 SSE stream timed out", code="timeout")
+                    line = resp.readline(MAX_SSE_LINE_BYTES + 1)
                     if not line:
                         break
+                    if len(line) > MAX_SSE_LINE_BYTES:
+                        raise VoxCPMError(
+                            "VoxCPM2 SSE line exceeds maximum allowed length",
+                            code="line_too_long",
+                        )
                     yield line
 
-            return _consume_sse_lines(_lines(), t0=t0, secret_key=self.api_key)
+            return _consume_sse_lines(
+                _lines(),
+                t0=t0,
+                secret_key=self.api_key,
+                deadline=deadline,
+            )
         finally:
             try:
                 conn.close()

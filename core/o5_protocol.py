@@ -187,20 +187,33 @@ def _looks_like_f32le_audio(raw: bytes, sample_rate: int = OUTPUT_SAMPLE_RATE) -
     i16vals: list[float] = []
     f_diffs: list[float] = []
     i_diffs: list[float] = []
+    bad_cnt = 0
+    total_floats = 0
     for sl in slices:
         nf = len(sl) // 4
         if nf <= 0:
             continue
         fs = struct.unpack(f"<{nf}f", sl)
+        sanitized_fs: list[float] = []
         for v in fs:
+            total_floats += 1
             if not math.isfinite(v) or abs(v) > 4.0:
-                return False
+                bad_cnt += 1
+                sanitized_fs.append(0.0)
+            else:
+                sanitized_fs.append(v)
         s16 = struct.unpack(f"<{nf * 2}h", sl)
-        fvals.extend(fs)
+        fvals.extend(sanitized_fs)
         i16vals.extend(float(s) for s in s16)
         if nf >= 2:
-            f_diffs.append(_mean_abs_diff(fs))
+            f_diffs.append(_mean_abs_diff(sanitized_fs))
             i_diffs.append(_mean_abs_diff([float(s) for s in s16]))
+
+    if total_floats <= 0:
+        return False
+    max_allowed_bad = 0 if total_floats < 16 else max(1, int(total_floats * 0.01))
+    if bad_cnt > max_allowed_bad:
+        return False
 
     non_zero = [abs(v) for v in fvals if v != 0.0]
     if not non_zero:
@@ -217,11 +230,11 @@ def _looks_like_f32le_audio(raw: bytes, sample_rate: int = OUTPUT_SAMPLE_RATE) -
     i16_ratio = i16_diff / max(i16_rms, 1e-12)
     f32_ratio = f32_diff / max(f32_rms, 1e-12)
 
+    if i16_ratio < 0.75:
+        return False
     if len(fvals) < 8:
         return i16_ratio >= 0.85
-    if len(raw) == one_sec_f32_bytes:
-        return i16_ratio >= 0.75 or f32_ratio < i16_ratio
-    return i16_ratio >= 0.75 and (f32_ratio < i16_ratio or f32_ratio <= 1.35)
+    return f32_ratio < i16_ratio or f32_ratio <= 1.35
 
 
 def decode_audio_delta(
@@ -231,6 +244,7 @@ def decode_audio_delta(
     protocol_version: str = "5",
     sample_rate: int = OUTPUT_SAMPLE_RATE,
     audio_output_format: str = "auto",
+    sticky_format: str = "",
 ) -> tuple[bytes, str]:
     """Decode a base64 server audio delta into (mono PCM16 bytes, resolved source format)."""
     if not isinstance(encoded, str) or not encoded:
@@ -250,6 +264,10 @@ def decode_audio_delta(
             resolved = cfg_fmt
         elif normalize_protocol_version(protocol_version) == "4":
             resolved = "f32le"
+        elif sticky_format == "f32le" and len(raw) % 4 == 0:
+            resolved = "f32le"
+        elif sticky_format == "pcm16":
+            resolved = "pcm16"
         elif _looks_like_f32le_audio(raw, sample_rate=sample_rate):
             resolved = "f32le"
         else:
@@ -270,6 +288,7 @@ def convert_audio_to_pcm16(
     protocol_version: str = "5",
     sample_rate: int = OUTPUT_SAMPLE_RATE,
     audio_output_format: str = "auto",
+    sticky_format: str = "",
 ) -> bytes:
     """Decode a base64 server audio delta into mono PCM16 bytes (usually 24kHz)."""
     pcm16, _resolved = decode_audio_delta(
@@ -278,43 +297,103 @@ def convert_audio_to_pcm16(
         protocol_version=protocol_version,
         sample_rate=sample_rate,
         audio_output_format=audio_output_format,
+        sticky_format=sticky_format,
     )
     return pcm16
 
 
-def resample_pcm16(pcm: bytes, rate_from: int, rate_to: int) -> bytes:
-    """Linear resampling for PCM16 mono audio (stdlib fallback implementation)."""
+def upsample_2x_pcm16(
+    pcm: bytes,
+    prev_sample: int | None = None,
+) -> tuple[bytes, int | None]:
+    """Stateful 2x linear upsampling (e.g. 24kHz -> 48kHz) continuous across chunk boundaries."""
+    count = len(pcm) // 2
+    if count <= 0:
+        return b"", prev_sample
+    samples = struct.unpack(f"<{count}h", pcm[: count * 2])
+    out = array.array("h")
+    prev = prev_sample
+    for cur in samples:
+        if prev is None:
+            mid = cur
+        else:
+            mid = max(-32768, min(32767, (prev + cur) // 2))
+        out.append(mid)
+        out.append(cur)
+        prev = cur
+    if struct.pack("<h", 1) != b"\x01\x00":
+        out.byteswap()
+    return out.tobytes(), prev
+
+
+def resample_pcm16(
+    pcm: bytes,
+    rate_from: int,
+    rate_to: int,
+    *,
+    prev_sample: int | None = None,
+    return_state: bool = False,
+) -> bytes | tuple[bytes, int | None]:
+    """Linear resampling for PCM16 mono audio (optional stateful continuity across chunks)."""
     if not pcm or rate_from == rate_to or rate_from <= 0 or rate_to <= 0:
+        if return_state:
+            cnt = len(pcm) // 2
+            last = struct.unpack_from("<h", pcm, (cnt - 1) * 2)[0] if cnt > 0 else prev_sample
+            return pcm, last
         return pcm
+    count = len(pcm) // 2
+    if count <= 0:
+        return (b"", prev_sample) if return_state else b""
+    if rate_to == rate_from * 2 and prev_sample is not None:
+        out_bytes, last = upsample_2x_pcm16(pcm, prev_sample=prev_sample)
+        return (out_bytes, last) if return_state else out_bytes
     try:
         import numpy as np  # type: ignore
 
-        src = np.frombuffer(pcm, dtype="<i2").astype(np.float32)
-        n_out = int(len(src) * rate_to / rate_from)
-        if n_out <= 0:
-            return b""
-        idx = np.linspace(0.0, len(src) - 1, n_out)
+        raw_src = np.frombuffer(pcm[: count * 2], dtype="<i2").astype(np.float32)
+        last_sample = int(raw_src[-1])
+        if prev_sample is not None:
+            src = np.concatenate(([float(prev_sample)], raw_src))
+            n_out = max(1, int(count * rate_to / rate_from))
+            idx = np.linspace(float(rate_from) / float(rate_to), float(count), n_out)
+        else:
+            src = raw_src
+            n_out = int(len(src) * rate_to / rate_from)
+            if n_out <= 0:
+                return (b"", last_sample) if return_state else b""
+            idx = np.linspace(0.0, len(src) - 1, n_out)
         out = np.interp(idx, np.arange(len(src)), src)
-        return np.rint(np.clip(out, -32768, 32767)).astype("<i2").tobytes()
+        res = np.rint(np.clip(out, -32768, 32767)).astype("<i2").tobytes()
+        return (res, last_sample) if return_state else res
     except Exception:
         pass
-    count = len(pcm) // 2
-    if count <= 0:
-        return b""
     src_arr = struct.unpack(f"<{count}h", pcm[: count * 2])
-    n_out = max(1, int(count * rate_to / float(rate_from)))
-    out_arr = array.array("h")
-    for i in range(n_out):
-        pos = i * (count - 1) / float(max(1, n_out - 1)) if n_out > 1 else 0.0
-        lo = int(pos)
-        hi = min(count - 1, lo + 1)
-        frac = pos - lo
-        val = src_arr[lo] * (1.0 - frac) + src_arr[hi] * frac
-        out_arr.append(max(-32768, min(32767, int(round(val)))))
-    if struct.pack("<h", 1) == b"\x01\x00":
-        return out_arr.tobytes()
-    out_arr.byteswap()
-    return out_arr.tobytes()
+    last_sample = int(src_arr[-1])
+    if prev_sample is not None:
+        padded = (int(prev_sample),) + src_arr
+        n_out = max(1, int(count * rate_to / float(rate_from)))
+        out_arr = array.array("h")
+        for i in range(n_out):
+            pos = (i + 1) * float(count) / float(n_out)
+            lo = int(pos)
+            hi = min(count, lo + 1)
+            frac = pos - lo
+            val = padded[lo] * (1.0 - frac) + padded[hi] * frac
+            out_arr.append(max(-32768, min(32767, int(round(val)))))
+    else:
+        n_out = max(1, int(count * rate_to / float(rate_from)))
+        out_arr = array.array("h")
+        for i in range(n_out):
+            pos = i * (count - 1) / float(max(1, n_out - 1)) if n_out > 1 else 0.0
+            lo = int(pos)
+            hi = min(count - 1, lo + 1)
+            frac = pos - lo
+            val = src_arr[lo] * (1.0 - frac) + src_arr[hi] * frac
+            out_arr.append(max(-32768, min(32767, int(round(val)))))
+    if struct.pack("<h", 1) != b"\x01\x00":
+        out_arr.byteswap()
+    res = out_arr.tobytes()
+    return (res, last_sample) if return_state else res
 
 
 def encode_pcm16_b64(pcm: bytes) -> str:
@@ -423,12 +502,14 @@ class O5ProtocolCodec:
     ) -> None:
         self.protocol_version = normalize_protocol_version(protocol_version)
         self.audio_output_format = normalize_audio_output_format(audio_output_format)
+        self._detected_audio_format = ""
         self.state = "waiting"  # waiting | initializing | ready | closing | closed
         self.session_id: str | None = None
 
     def reset(self) -> None:
         self.state = "waiting"
         self.session_id = None
+        self._detected_audio_format = ""
 
     @property
     def ready(self) -> bool:
@@ -698,9 +779,18 @@ class O5ProtocolCodec:
                         protocol_version=self.protocol_version,
                         sample_rate=sr,
                         audio_output_format=self.audio_output_format,
+                        sticky_format=self._detected_audio_format,
                     )
                 except ValueError as exc:
                     return ErrorEvent(code="invalid_audio", message=str(exc), raw=event)
+                if (
+                    self.audio_output_format == "auto"
+                    and not fmt
+                    and not self._detected_audio_format
+                ):
+                    raw_dec = base64.b64decode(encoded, validate=True)
+                    if any(raw_dec) or len(raw_dec) == max(4, sr * 4):
+                        self._detected_audio_format = src_fmt
                 return AudioDeltaEvent(
                     pcm16=pcm16,
                     sample_rate=sr,

@@ -104,12 +104,16 @@ class _FakeSSEResp:
         self.status = status_code
         self.headers = {"Content-Type": content_type}
         self.content = content
+        self._read_done = False
         self.text = ""
 
     def iter_lines(self):
         return iter(self._lines)
 
     def read(self, _n: int = -1) -> bytes:
+        if self._read_done:
+            return b""
+        self._read_done = True
         return self.content
 
     def close(self) -> None:
@@ -202,6 +206,57 @@ class VoxCPMClientTests(unittest.TestCase):
         self.assertNotIn("sk-secret-vox-123", str(ctx.exception))
         self.assertNotIn("abc123", str(ctx.exception))
 
+    def test_sse_deadline_line_length_and_streaming_audio_cap(self) -> None:
+        from unittest.mock import patch
+        from voice.voxcpm_client import MAX_OUTPUT_AUDIO_BYTES, MAX_SSE_LINE_BYTES
+
+        cfg = {"ai": {"api_base": "https://api.modelbest.cn/v1", "api_key": "sk-test-lim"}}
+
+        # Oversized SSE line rejected before JSON parsing.
+        sess_long = MagicMock()
+        sess_long.post.return_value = _FakeSSEResp([b"data: " + b"A" * (MAX_SSE_LINE_BYTES + 10)])
+        with self.assertRaises(VoxCPMError) as ctx_long:
+            VoxCPMClient(cfg, session=sess_long).synthesize("测试")
+        self.assertEqual(ctx_long.exception.code, "line_too_long")
+
+        # Total deadline enforced across slow SSE chunks.
+        class _SlowResp(_FakeSSEResp):
+            def iter_lines(self, chunk_size=16384):
+                yield b": keepalive\n"
+                time.sleep(0.05)
+                yield b": keepalive\n"
+
+        sess_slow = MagicMock()
+        sess_slow.post.return_value = _SlowResp([])
+        mono_vals = iter([100.0, 100.0, 105.0, 105.0])
+        with patch("voice.voxcpm_client.time.monotonic", side_effect=lambda: next(mono_vals)):
+            with self.assertRaises(VoxCPMError) as ctx_to:
+                VoxCPMClient(cfg, session=sess_slow, timeout_s=1.0).synthesize("测试")
+        self.assertEqual(ctx_to.exception.code, "timeout")
+
+        # Streaming audio/ response uses iter_content and never touches .content.
+        class _StreamingAudioResp:
+            status_code = 200
+            headers = {"Content-Type": "audio/wav"}
+            text = ""
+
+            @property
+            def content(self):
+                raise AssertionError(".content must not be accessed when iter_content exists")
+
+            def iter_content(self, chunk_size=16384):
+                for _ in range((MAX_OUTPUT_AUDIO_BYTES // 1024 // 1024) + 2):
+                    yield b"\x00" * (1024 * 1024)
+
+            def close(self):
+                pass
+
+        sess_big = MagicMock()
+        sess_big.post.return_value = _StreamingAudioResp()
+        with self.assertRaises(VoxCPMError) as ctx_big:
+            VoxCPMClient(cfg, session=sess_big).synthesize("测试")
+        self.assertEqual(ctx_big.exception.code, "output_too_large")
+
 
 class AudioManagerAndArbiterTests(unittest.TestCase):
     def test_dac_mixer_clamps_gain_and_sets_gain_before_unmute(self) -> None:
@@ -257,18 +312,40 @@ class AudioManagerAndArbiterTests(unittest.TestCase):
     def test_arbiter_duplex_suppression_and_alert_preemption(self) -> None:
         arb = AudioArbiter()
         preempted = threading.Event()
-        arb.acquire_duplex(on_preempt=preempted.set)
+
+        # acquire_duplex must return False and NOT flip _duplex_active when playback lock is held.
+        ok_hold, ev_hold = arb.request_playback(priority="normal", preempt=False)
+        self.assertTrue(ok_hold)
+        arb._active_proc = None  # simulate uninterruptible lock holder
+        self.assertFalse(arb.acquire_duplex(on_preempt=preempted.set, wait_timeout_s=0.05))
+        self.assertFalse(arb.is_duplex_active())
+        arb.finish_playback(ev_hold)
+
+        # Normal priority with preempt=True still MUST NOT preempt active duplex.
+        def _on_preempt():
+            preempted.set()
+            arb.release_duplex()
+
+        self.assertTrue(arb.acquire_duplex(on_preempt=_on_preempt))
         self.assertTrue(arb.is_duplex_active())
-        ok_norm, ev_norm = arb.request_playback(priority="normal", preempt=False)
+        ok_norm, ev_norm = arb.request_playback(priority="normal", preempt=True)
         self.assertFalse(ok_norm)
         self.assertIsNone(ev_norm)
+        self.assertFalse(preempted.is_set())
 
-        ok_alert, ev_alert = arb.request_playback(priority="alert", preempt=True)
+        # Alert preempts duplex and waits until release_duplex() fires.
+        ok_alert, ev_alert = arb.request_playback(priority="alert", preempt=True, duplex_wait_timeout_s=0.5)
         self.assertTrue(ok_alert)
         self.assertTrue(preempted.is_set())
-        arb.finish_playback(ev_alert)
-        arb.release_duplex()
         self.assertFalse(arb.is_duplex_active())
+        arb.finish_playback(ev_alert)
+
+        # Alert times out cleanly if duplex fails to release.
+        self.assertTrue(arb.acquire_duplex(on_preempt=lambda: None))
+        ok_to, ev_to = arb.request_playback(priority="alert", preempt=True, duplex_wait_timeout_s=0.05)
+        self.assertFalse(ok_to)
+        self.assertIsNone(ev_to)
+        arb.release_duplex()
 
         # Lower-priority active playback is cancelled by urgent alert preemption.
         ok1, ev1 = arb.request_playback(priority="normal", preempt=False)
@@ -286,6 +363,13 @@ class AudioManagerAndArbiterTests(unittest.TestCase):
         self.assertTrue(ev1.is_set())
         self.assertTrue(done_evt.wait(1.0))
         arb.finish_playback(ev2)
+
+        # AudioManager.busy is lock-backed property.
+        mgr = AudioManager({})
+        mgr.busy = True
+        self.assertTrue(mgr.busy)
+        mgr.busy = False
+        self.assertFalse(mgr.busy)
 
 
 class TTSRouterTests(unittest.TestCase):
@@ -608,9 +692,143 @@ class ControllerAndWebTTSTests(unittest.TestCase):
                 self.assertEqual(st_vpp, 200)
                 self.assertTrue(json.loads(raw_vpp)["played"])
                 ctrl.audio.play_wav_bytes.assert_called_once()
+
+                st_over, _ = _http_call(
+                    f"{base}/api/test/tts",
+                    method="POST",
+                    body={"mode": "voxcpm2_probe", "play": False, "message": "字" * 201},
+                )
+                self.assertEqual(st_over, 400)
             finally:
                 srv.stop()
                 ctrl.close()
+
+    def test_hwref_no_auto_restart_concurrent_fallback_and_stateful_upsample(self) -> None:
+        from unittest.mock import patch
+
+        # P1 #2: crashed proc must set crashed=True and NEVER auto-restart via open() in write()/_write_chunk().
+        hw = HwRefCaptureBackend(Path("/bin/true"))
+        hw._ever_opened = True
+        hw.open = MagicMock(side_effect=AssertionError("must not auto-reopen crashed hwref"))
+        dead_proc = MagicMock()
+        dead_proc.poll.return_value = 1
+        dead_proc.stdin = MagicMock()
+        hw._proc = dead_proc
+        hw.write(b"\x01\x00" * 100)
+        self.assertTrue(hw.crashed)
+        self.assertEqual(hw.exit_code, 1)
+        hw._write_chunk(b"\x01\x00" * 100)
+        hw.open.assert_not_called()
+
+        # P2 #1: stateful 24k->48k upsample continuous across consecutive write() calls.
+        hw_up = HwRefCaptureBackend(Path("/bin/true"), play_rate=48000, upsample_stdin_to_play_rate=True)
+        hw_up._ever_opened = True
+        live_proc = MagicMock()
+        live_proc.poll.return_value = None
+        hw_up._proc = live_proc
+        hw_up._write_thread = MagicMock()
+        hw_up._write_thread.is_alive.return_value = True
+        hw_up.write(struct.pack("<2h", 100, 200))
+        hw_up.write(struct.pack("<2h", 400, 600))
+        q1 = hw_up._write_q.get_nowait()
+        q2 = hw_up._write_q.get_nowait()
+        self.assertEqual(struct.unpack("<4h", q1), (100, 100, 150, 200))
+        self.assertEqual(struct.unpack("<4h", q2), (300, 400, 500, 600))
+
+        # P1 #3: concurrent _fallback_to_subband calls only instantiate SubbandAplayBackend once.
+        pipe = DuplexAudioPipeline({"ai": {"realtime": {"echo_mode": "auto"}}})
+        pipe._opened = True
+        failed = MagicMock()
+        pipe._backend = failed
+        created = {"count": 0}
+        created_lock = threading.Lock()
+
+        class _SlowSubband:
+            def __init__(self, **_kwargs):
+                time.sleep(0.05)
+                with created_lock:
+                    created["count"] += 1
+
+            def open(self):
+                return True
+
+            def close(self):
+                pass
+
+        with patch("voice.duplex_audio.SubbandAplayBackend", _SlowSubband):
+            t1 = threading.Thread(target=lambda: pipe._fallback_to_subband("runtime_exit", failed))
+            t2 = threading.Thread(target=lambda: pipe._fallback_to_subband("runtime_exit", failed))
+            t1.start()
+            t2.start()
+            t1.join(timeout=2.0)
+            t2.join(timeout=2.0)
+        self.assertEqual(created["count"], 1)
+        self.assertTrue(pipe.fallback_triggered)
+        failed.close.assert_called_once()
+
+    def test_legacy_voice_resets_degraded_and_o5_retry_avoids_error_flash(self) -> None:
+        from tests.test_o5_realtime_session import MockAudio, MockWS, _make_cfg, _ready_responder
+
+        # P2 #4: switching to _realtime_enabled()==False resets degraded/status.
+        cfg_leg = deep_merge(
+            load_config(APP_DIR, picoclaw_dir=None, modelbest_dir=None, include_local=False),
+            {
+                "ai": {"protocol": "o5_realtime", "realtime": {"enabled": False}},
+                "vision": {"storage": {"db_path": ":memory:"}},
+            },
+        )
+        ctrl = PineaHomeController(cfg_leg)
+        try:
+            ctrl.store.update_voice(degraded=True, status="degraded", mode="legacy")
+            ctrl.wake_listener = MagicMock()
+            ctrl.audio = MagicMock()
+            ctrl.audio.play_tone.return_value = True
+            ctrl.audio.record_utterance.return_value = b""
+            ctrl._run_voice_flow()
+            vs = ctrl.store.snapshot()["voice_status"]
+            self.assertFalse(vs.get("degraded"))
+            self.assertEqual(vs.get("status"), "")
+        finally:
+            ctrl.close()
+
+        # P2 #5: first handshake timeout retries without flashing phase="error" in StateStore.
+        phases: list[str] = []
+        cfg_rt = _make_cfg()
+        store = StateStore(cfg_rt)
+        orig_update = store.update_voice
+
+        def _spy_update(**kwargs):
+            if "phase" in kwargs:
+                phases.append(str(kwargs["phase"]))
+            return orig_update(**kwargs)
+
+        store.update_voice = _spy_update
+        calls = {"n": 0}
+
+        async def _flaky_ws(url, **kwargs):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                return MockWS(lambda _ws, _msg: None)  # never sends session.created -> timeout
+            return MockWS(_ready_responder)
+
+        sess = O5RealtimeSession(
+            cfg_rt,
+            store=store,
+            ws_connect=_flaky_ws,
+            audio_pipeline=MockAudio(),
+            manage_wake=False,
+            connect_timeout_s=0.15,
+        )
+        sess._connect_timeout_s = 0.15
+        sess.start()
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline and not sess.was_ready:
+            time.sleep(0.02)
+        sess.stop("user_stop")
+        sess.join(timeout=2.0)
+        self.assertEqual(calls["n"], 2)
+        self.assertTrue(sess.was_ready)
+        self.assertNotIn("error", phases)
 
 
 class StaticPromptAssetsTests(unittest.TestCase):

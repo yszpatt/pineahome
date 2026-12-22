@@ -998,6 +998,8 @@ class WebAdminServer:
             if want_play and ctrl is None:
                 return HTTPStatus.BAD_REQUEST, {"ok": False, "error": "独立预览模式下不支持播放硬件测试音"}
             msg = str(body.get("message") or DEFAULT_PROMPT_TEXTS.get("welcome_home", "你好，欢迎回家")).strip()
+            if len(msg) > 200:
+                return HTTPStatus.BAD_REQUEST, {"ok": False, "error": "测试文本长度不能超过 200 字"}
             api_key = self._resolve_draft_secret(body, "api_key", "ai", "api_key", "clear_api_key")
             signer = None
             if ctrl is not None and not api_key:
