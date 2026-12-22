@@ -88,6 +88,7 @@ class AlertDispatcher:
         summary: str,
         speech: str = "",
         *,
+        prompt_id: str = "",
         arming_mode: str = "home",
         vlm_used: bool = False,
         vlm_confirmed: bool = False,
@@ -127,7 +128,14 @@ class AlertDispatcher:
         if speech_txt and self.tts is not None and not tts_suppressed:
             try:
                 priority = "alert" if sev in ("warning", "alert") else "normal"
-                res = self.tts.speak(speech_txt, priority=priority)
+                pid = str(prompt_id or "").strip()
+                if pid:
+                    try:
+                        res = self.tts.speak(speech_txt, priority=priority, prompt_id=pid)
+                    except TypeError:
+                        res = self.tts.speak(speech_txt, priority=priority)
+                else:
+                    res = self.tts.speak(speech_txt, priority=priority)
                 if _result_ok(res):
                     channels.append("tts")
             except Exception:

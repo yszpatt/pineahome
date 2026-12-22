@@ -1,4 +1,4 @@
-"""Pure-stdlib codec, event dataclasses, and state machine for `MiniCPM-o-5.0`.
+"""Pure-stdlib codec, event dataclasses, and state machine for `MiniCPM-o-5.5`.
 
 Wire protocol (v5, with v4 compatibility):
 - ``session.init``      -> server ``session.created`` (``session_id``)
@@ -28,7 +28,7 @@ import logging
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_MODEL = "MiniCPM-o-5.0"
+DEFAULT_MODEL = "MiniCPM-o-5.5"
 DEFAULT_REALTIME_URL = "wss://api.modelbest.cn/v1/realtime"
 DEFAULT_VOICE = "builtin:ref_minicpm_signature_fix.wav"
 INPUT_SAMPLE_RATE = 16000
@@ -38,6 +38,7 @@ UNIT_BYTES_16K_PCM16 = INPUT_SAMPLE_RATE * 2  # 32000 bytes = 1 second mono S16
 SILENT_UNIT_16K = b"\x00" * UNIT_BYTES_16K_PCM16
 OUTPUT_CHUNK_SAMPLES_24K = 2400  # 100ms @ 24kHz
 OUTPUT_CHUNK_BYTES_24K = OUTPUT_CHUNK_SAMPLES_24K * 2  # 4800 bytes PCM16
+VALID_AUDIO_OUTPUT_FORMATS = frozenset({"auto", "f32le", "pcm16"})
 
 # Minimal valid 1x1 black JPEG placeholder (in-memory only, never written to disk).
 PLACEHOLDER_JPEG_B64 = (
@@ -138,14 +139,100 @@ def float32_to_pcm16(raw_f32: bytes) -> bytes:
     return out.tobytes()
 
 
-def convert_audio_to_pcm16(
+def normalize_audio_output_format(value: Any, default: str = "auto") -> str:
+    """Normalize configured o5 audio output format ('auto' | 'f32le' | 'pcm16')."""
+    if value is None:
+        return default
+    text = str(value).strip().lower()
+    if not text or text == "auto":
+        return "auto"
+    if "f32" in text or "float" in text:
+        return "f32le"
+    if text in ("pcm16", "s16le", "s16", "i16le", "i16", "int16", "pcm"):
+        return "pcm16"
+    return default
+
+
+def _mean_abs_diff(values: list[float] | tuple[float, ...]) -> float:
+    if len(values) < 2:
+        return 0.0
+    total = 0.0
+    prev = values[0]
+    for cur in values[1:]:
+        total += abs(cur - prev)
+        prev = cur
+    return total / float(len(values) - 1)
+
+
+def _looks_like_f32le_audio(raw: bytes, sample_rate: int = OUTPUT_SAMPLE_RATE) -> bool:
+    """Heuristically distinguish raw mono f32le waveforms from PCM16 bytes."""
+    if len(raw) < 4 or len(raw) % 4 != 0:
+        return False
+    one_sec_f32_bytes = max(4, int(sample_rate) * 4)
+    if raw == b"\x00" * len(raw):
+        return len(raw) == one_sec_f32_bytes
+
+    n_floats = len(raw) // 4
+    if n_floats > 2048:
+        mid_start = (n_floats - 1024) // 2
+        slices = (
+            raw[: 512 * 4],
+            raw[mid_start * 4 : (mid_start + 1024) * 4],
+            raw[-512 * 4 :],
+        )
+    else:
+        slices = (raw,)
+
+    fvals: list[float] = []
+    i16vals: list[float] = []
+    f_diffs: list[float] = []
+    i_diffs: list[float] = []
+    for sl in slices:
+        nf = len(sl) // 4
+        if nf <= 0:
+            continue
+        fs = struct.unpack(f"<{nf}f", sl)
+        for v in fs:
+            if not math.isfinite(v) or abs(v) > 4.0:
+                return False
+        s16 = struct.unpack(f"<{nf * 2}h", sl)
+        fvals.extend(fs)
+        i16vals.extend(float(s) for s in s16)
+        if nf >= 2:
+            f_diffs.append(_mean_abs_diff(fs))
+            i_diffs.append(_mean_abs_diff([float(s) for s in s16]))
+
+    non_zero = [abs(v) for v in fvals if v != 0.0]
+    if not non_zero:
+        return len(raw) == one_sec_f32_bytes
+    if max(non_zero) < 1e-6:
+        return False
+    if (sum(1 for a in non_zero if a < 1e-10) / float(len(non_zero))) > 0.25:
+        return False
+
+    i16_rms = math.sqrt(sum(s * s for s in i16vals) / float(len(i16vals)))
+    f32_rms = math.sqrt(sum(v * v for v in fvals) / float(len(fvals)))
+    i16_diff = sum(i_diffs) / float(len(i_diffs)) if i_diffs else 0.0
+    f32_diff = sum(f_diffs) / float(len(f_diffs)) if f_diffs else 0.0
+    i16_ratio = i16_diff / max(i16_rms, 1e-12)
+    f32_ratio = f32_diff / max(f32_rms, 1e-12)
+
+    if len(fvals) < 8:
+        return i16_ratio >= 0.85
+    if len(raw) == one_sec_f32_bytes:
+        return i16_ratio >= 0.75 or f32_ratio < i16_ratio
+    return i16_ratio >= 0.75 and (f32_ratio < i16_ratio or f32_ratio <= 1.35)
+
+
+def decode_audio_delta(
     encoded: str,
     *,
     sample_format: str = "",
     protocol_version: str = "5",
     sample_rate: int = OUTPUT_SAMPLE_RATE,
-) -> bytes:
-    """Decode a base64 server audio delta into mono PCM16 bytes (usually 24kHz)."""
+    audio_output_format: str = "auto",
+) -> tuple[bytes, str]:
+    """Decode a base64 server audio delta into (mono PCM16 bytes, resolved source format)."""
     if not isinstance(encoded, str) or not encoded:
         raise ValueError("missing audio payload")
     try:
@@ -155,19 +242,44 @@ def convert_audio_to_pcm16(
     if not raw:
         raise ValueError("empty audio payload")
     fmt = str(sample_format or "").strip().lower()
-    if not fmt:
-        # v4 streamed float32; v5 streams 24kHz mono S16 PCM.
-        if normalize_protocol_version(protocol_version) == "4":
-            fmt = "f32le"
+    if fmt:
+        resolved = "f32le" if ("f32" in fmt or "float" in fmt) else "pcm16"
+    else:
+        cfg_fmt = normalize_audio_output_format(audio_output_format)
+        if cfg_fmt in ("f32le", "pcm16"):
+            resolved = cfg_fmt
+        elif normalize_protocol_version(protocol_version) == "4":
+            resolved = "f32le"
+        elif _looks_like_f32le_audio(raw, sample_rate=sample_rate):
+            resolved = "f32le"
         else:
-            fmt = "pcm16"
-    if "f32" in fmt or "float" in fmt:
+            resolved = "pcm16"
+    if resolved == "f32le":
         if len(raw) % 4 != 0:
             raise ValueError("invalid float32 audio length")
-        return float32_to_pcm16(raw)
+        return float32_to_pcm16(raw), "f32le"
     if len(raw) % 2 != 0:
         raise ValueError("invalid PCM16 audio length")
-    return raw
+    return raw, "pcm16"
+
+
+def convert_audio_to_pcm16(
+    encoded: str,
+    *,
+    sample_format: str = "",
+    protocol_version: str = "5",
+    sample_rate: int = OUTPUT_SAMPLE_RATE,
+    audio_output_format: str = "auto",
+) -> bytes:
+    """Decode a base64 server audio delta into mono PCM16 bytes (usually 24kHz)."""
+    pcm16, _resolved = decode_audio_delta(
+        encoded,
+        sample_format=sample_format,
+        protocol_version=protocol_version,
+        sample_rate=sample_rate,
+        audio_output_format=audio_output_format,
+    )
+    return pcm16
 
 
 def resample_pcm16(pcm: bytes, rate_from: int, rate_to: int) -> bytes:
@@ -239,6 +351,7 @@ class TextDeltaEvent:
 class AudioDeltaEvent:
     pcm16: bytes = b""
     sample_rate: int = OUTPUT_SAMPLE_RATE
+    source_format: str = ""
     raw: dict[str, Any] = field(default_factory=dict, repr=False)
 
     @property
@@ -303,8 +416,13 @@ AudioEvent = AudioDeltaEvent
 class O5ProtocolCodec:
     """Encodes client messages and decodes server events for o5 realtime sessions."""
 
-    def __init__(self, protocol_version: str = "5") -> None:
+    def __init__(
+        self,
+        protocol_version: str = "5",
+        audio_output_format: str = "auto",
+    ) -> None:
         self.protocol_version = normalize_protocol_version(protocol_version)
+        self.audio_output_format = normalize_audio_output_format(audio_output_format)
         self.state = "waiting"  # waiting | initializing | ready | closing | closed
         self.session_id: str | None = None
 
@@ -574,15 +692,21 @@ class O5ProtocolCodec:
                 except (TypeError, ValueError):
                     sr = OUTPUT_SAMPLE_RATE
                 try:
-                    pcm16 = convert_audio_to_pcm16(
+                    pcm16, src_fmt = decode_audio_delta(
                         encoded,
                         sample_format=fmt,
                         protocol_version=self.protocol_version,
                         sample_rate=sr,
+                        audio_output_format=self.audio_output_format,
                     )
                 except ValueError as exc:
                     return ErrorEvent(code="invalid_audio", message=str(exc), raw=event)
-                return AudioDeltaEvent(pcm16=pcm16, sample_rate=sr, raw=event)
+                return AudioDeltaEvent(
+                    pcm16=pcm16,
+                    sample_rate=sr,
+                    source_format=src_fmt,
+                    raw=event,
+                )
             if output_kind in ("listen", "listening"):
                 return ListenEvent(active=bool(event.get("active", True)), raw=event)
             if output_kind in ("speak", "speaking"):

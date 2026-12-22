@@ -390,6 +390,8 @@ class VisionAskRoutingRegressionTests(unittest.TestCase):
 
     def test_safe_http_model_blocks_o5_realtime_ids(self) -> None:
         for model_id in (
+            "MiniCPM-o-5.5",
+            "minicpm-o-5.5",
             "MiniCPM-o-5.0",
             "minicpm-o-5.0",
             "minicpm-o5-realtime",
@@ -439,11 +441,15 @@ class DuplexAudioRegressionTests(unittest.TestCase):
                 f"data = sys.stdin.buffer.read(4800)\n"
                 f"pathlib.Path({str(out)!r}).write_bytes(data)\n",
             )
-            backend = HwRefCaptureBackend(script, play_rate=48000)
+            backend = HwRefCaptureBackend(script, route=3, play_rate=48000)
             self.assertTrue(backend.available)
             self.assertTrue(backend.open())
             try:
-                payload = b"\x11\x22" * 2400  # 4800 bytes
+                self.assertIn("--route", backend.last_cmd)
+                self.assertEqual(backend.last_cmd[backend.last_cmd.index("--route") + 1], "3")
+                self.assertIn("--play-rate", backend.last_cmd)
+                self.assertEqual(backend.last_cmd[backend.last_cmd.index("--play-rate") + 1], "48000")
+                payload = b"\x11\x22" * 2400  # 4800 bytes @ 24kHz stdin rate (= 0.1s)
                 t0 = time.monotonic()
                 before = backend._play_until
                 backend.write(payload)
@@ -451,8 +457,9 @@ class DuplexAudioRegressionTests(unittest.TestCase):
                 self.assertLess(elapsed, 0.15)
                 self.assertTrue(_wait_until(lambda: out.is_file() and out.stat().st_size == 4800, timeout=2.0))
                 self.assertEqual(out.read_bytes(), payload)
+                # o5-hwref-capture always accepts 24kHz PCM16 on stdin and resamples internally to --play-rate.
                 dur = backend._play_until - max(before, t0)
-                self.assertAlmostEqual(dur, 4800 / float(48000 * 2), delta=0.03)
+                self.assertAlmostEqual(dur, 4800 / float(24000 * 2), delta=0.03)
             finally:
                 backend.close()
 

@@ -444,7 +444,8 @@ class AutoLeaveHysteresisTests(unittest.TestCase):
         warn_trigs = engine.evaluate([], now=240.0, arming_mode="home")
         self.assertEqual([t.rule_id for t in warn_trigs], ["auto_leave_warning"])
         self.assertIsNone(warn_trigs[0].scene_id)
-        self.assertEqual(warn_trigs[0].speech, "")
+        self.assertEqual(warn_trigs[0].prompt_id, "auto_leave_warning")
+        self.assertEqual(warn_trigs[0].speech, "客厅无人，即将进入离家守护模式")
         self.assertEqual(warn_trigs[0].meta["remaining_s"], 60)
         # Warning fires only once per absence cycle.
         self.assertEqual(engine.evaluate([], now=260.0, arming_mode="home"), [])
@@ -452,15 +453,26 @@ class AutoLeaveHysteresisTests(unittest.TestCase):
         leave_trigs = engine.evaluate([], now=300.0, arming_mode="home")
         self.assertEqual([t.rule_id for t in leave_trigs], ["auto_leave"])
         self.assertEqual(leave_trigs[0].scene_id, "scene.leave_home")
-        self.assertEqual(leave_trigs[0].speech, "")
+        self.assertEqual(leave_trigs[0].prompt_id, "auto_leave")
+        self.assertEqual(leave_trigs[0].speech, "已进入离家守护模式")
 
-        # pre_off_warn_s=0 suppresses warning completely.
-        silent_cfg = deep_merge(self.cfg, {"vision": {"rules": {"auto_leave": {"pre_off_warn_s": 0}}}})
+        # pre_off_warn_s=0 suppresses warning completely; explicit empty speech/warn_speech silence prompts.
+        silent_cfg = deep_merge(
+            self.cfg,
+            {
+                "vision": {
+                    "rules": {
+                        "auto_leave": {"pre_off_warn_s": 0, "speech": "", "warn_speech": ""}
+                    }
+                }
+            },
+        )
         eng2 = SpatialRuleEngine(silent_cfg)
         self.assertEqual(eng2.evaluate([], now=0.0, arming_mode="home"), [])
         self.assertEqual(eng2.evaluate([], now=240.0, arming_mode="home"), [])
         trigs2 = eng2.evaluate([], now=300.0, arming_mode="home")
         self.assertEqual([t.rule_id for t in trigs2], ["auto_leave"])
+        self.assertEqual(trigs2[0].speech, "")
 
     def test_ignore_pets_single_false_person_frame_and_dropout_grace(self) -> None:
         engine = SpatialRuleEngine(self.cfg)

@@ -31,18 +31,32 @@ VALID_MAX_TOKENS_FIELDS = frozenset({"max_tokens", "max_completion_tokens"})
 VALID_HA_NOTIFY_SEVERITIES = frozenset({"off", "info", "warning", "alert"})
 VALID_AI_PROTOCOLS = frozenset({"o5_realtime", "chat_completions"})
 VALID_O5_PROTOCOL_VERSIONS = frozenset({"3", "4", "5", "auto"})
+VALID_AUDIO_OUTPUT_FORMATS = frozenset({"auto", "f32le", "pcm16"})
 VALID_O5_MODES = frozenset({"full_duplex"})
 VALID_O5_OMNI_MODES = frozenset({"video", "audio"})
 VALID_O5_INPUT_MODES = frozenset({"fc_duplex", "full_duplex"})
 VALID_ECHO_MODES = frozenset(
     {"auto", "hwref", "axfixed", "subband", "gate", "half_duplex", "off"}
 )
+VALID_GUARD_PROMPT_MODES = frozenset({"off", "static_wav", "voxcpm2", "ha_speaker"})
+VALID_HWREF_PLAY_RATES = frozenset({16000, 24000, 48000})
 
 PHASE1_DEFAULTS: dict[str, Any] = {
+    "voice": {
+        "local_speaker_enabled": True,
+        "local_speaker_gain": 45,
+        "guard_prompt_mode": "static_wav",
+        "voxcpm_dynamic_fallback": True,
+        "audio_assets_dir": "assets/audio",
+        "duplex": {
+            "hwref_route": 3,
+            "hwref_play_rate": 48000,
+        },
+    },
     "ai": {
         "protocol": "o5_realtime",
         "realtime_url": "wss://api.modelbest.cn/v1/realtime",
-        "model": "MiniCPM-o-5.0",
+        "model": "MiniCPM-o-5.5",
         "fallback_http_model": "MiniCPM-V-4.7-35B-A3B",
         "budget_reserve_pct": 20,
         "capabilities": {
@@ -59,6 +73,7 @@ PHASE1_DEFAULTS: dict[str, Any] = {
             "omni_mode": "video",
             "input_mode": "fc_duplex",
             "protocol_version": "5",
+            "audio_output_format": "auto",
             "voice": "builtin:ref_minicpm_signature_fix.wav",
             "echo_mode": "auto",
             "input_volume": 1.0,
@@ -136,7 +151,8 @@ PHASE1_DEFAULTS: dict[str, Any] = {
                 "pause_in_night": True,
                 "pause_in_quiet_hours": True,
                 "scene_id": "scene.leave_home",
-                "speech": "",
+                "speech": "已进入离家守护模式",
+                "warn_speech": "客厅无人，即将进入离家守护模式",
             },
         },
     },
@@ -248,6 +264,35 @@ def _normalize_scenes(cfg: dict[str, Any]) -> None:
 def _normalize_phase1_fields(cfg: dict[str, Any]) -> dict[str, Any]:
     """Fill Phase 1 defaults and coerce UI-submitted fields into clean primitives."""
     out = deep_merge(PHASE1_DEFAULTS, cfg) if isinstance(cfg, dict) else deepcopy(PHASE1_DEFAULTS)
+    voice_cfg = out.get("voice")
+    if isinstance(voice_cfg, dict):
+        voice_cfg["local_speaker_enabled"] = _coerce_bool(
+            voice_cfg.get("local_speaker_enabled", True), True
+        )
+        voice_cfg["local_speaker_gain"] = _try_coerce_float(
+            voice_cfg.get("local_speaker_gain", 45)
+        )
+        if isinstance(voice_cfg["local_speaker_gain"], float) and voice_cfg["local_speaker_gain"].is_integer():
+            voice_cfg["local_speaker_gain"] = int(voice_cfg["local_speaker_gain"])
+        voice_cfg["guard_prompt_mode"] = str(
+            voice_cfg.get("guard_prompt_mode", "static_wav") or "static_wav"
+        ).strip().lower()
+        voice_cfg["voxcpm_dynamic_fallback"] = _coerce_bool(
+            voice_cfg.get("voxcpm_dynamic_fallback", True), True
+        )
+        voice_cfg["audio_assets_dir"] = str(
+            voice_cfg.get("audio_assets_dir", "assets/audio") or "assets/audio"
+        ).strip()
+        duplex_cfg = voice_cfg.get("duplex")
+        if not isinstance(duplex_cfg, dict):
+            duplex_cfg = deepcopy(PHASE1_DEFAULTS["voice"]["duplex"])
+            voice_cfg["duplex"] = duplex_cfg
+        duplex_cfg["hwref_route"] = _try_coerce_float(duplex_cfg.get("hwref_route", 3))
+        if isinstance(duplex_cfg["hwref_route"], float) and duplex_cfg["hwref_route"].is_integer():
+            duplex_cfg["hwref_route"] = int(duplex_cfg["hwref_route"])
+        duplex_cfg["hwref_play_rate"] = _try_coerce_float(duplex_cfg.get("hwref_play_rate", 48000))
+        if isinstance(duplex_cfg["hwref_play_rate"], float) and duplex_cfg["hwref_play_rate"].is_integer():
+            duplex_cfg["hwref_play_rate"] = int(duplex_cfg["hwref_play_rate"])
     ai_cfg = out.get("ai")
     if isinstance(ai_cfg, dict):
         ai_cfg["budget_reserve_pct"] = _coerce_int(ai_cfg.get("budget_reserve_pct", 20), 20)
@@ -305,6 +350,9 @@ def _normalize_phase1_fields(cfg: dict[str, Any]) -> dict[str, Any]:
             except (TypeError, ValueError):
                 pass
         rt["protocol_version"] = pv_txt
+        rt["audio_output_format"] = str(
+            rt.get("audio_output_format", "auto") or "auto"
+        ).strip().lower()
         rt["voice"] = str(
             rt.get("voice", "builtin:ref_minicpm_signature_fix.wav")
             or "builtin:ref_minicpm_signature_fix.wav"
@@ -492,6 +540,8 @@ def _normalize_phase1_fields(cfg: dict[str, Any]) -> dict[str, Any]:
                     al["scene_id"] = str(al.get("scene_id") or "").strip()
                 if "speech" in al:
                     al["speech"] = str(al.get("speech") or "")
+                if "warn_speech" in al:
+                    al["warn_speech"] = str(al.get("warn_speech") or "")
 
             pet = rules.get("pet_on_sofa")
             if isinstance(pet, dict):
@@ -648,6 +698,36 @@ def validate_config(cfg: dict[str, Any]) -> list[str]:
             w_th = float(wake_cfg.get("threshold", 0.18))
             if w_th < 0.01 or w_th > 1.0:
                 raise ValueError("voice.wake_word.threshold must be between 0.01 and 1.0")
+        spk_gain = _require_finite_number(
+            voice_cfg.get("local_speaker_gain", 45),
+            "voice.local_speaker_gain",
+            min_val=0.0,
+            max_val=90.0,
+        )
+        del spk_gain
+        g_mode = str(voice_cfg.get("guard_prompt_mode", "static_wav")).strip().lower()
+        if g_mode not in VALID_GUARD_PROMPT_MODES:
+            raise ValueError(
+                f"voice.guard_prompt_mode must be one of {sorted(VALID_GUARD_PROMPT_MODES)}"
+            )
+        duplex_cfg = voice_cfg.get("duplex")
+        if duplex_cfg is not None:
+            if not isinstance(duplex_cfg, dict):
+                raise ValueError("voice.duplex must be a mapping")
+            route_val = duplex_cfg.get("hwref_route", 3)
+            route_num = _require_finite_number(
+                route_val, "voice.duplex.hwref_route", min_val=0.0, max_val=4.0
+            )
+            if int(route_num) != route_num:
+                raise ValueError("voice.duplex.hwref_route must be an integer between 0 and 4")
+            rate_val = duplex_cfg.get("hwref_play_rate", 48000)
+            rate_num = _require_finite_number(
+                rate_val, "voice.duplex.hwref_play_rate", min_val=16000.0, max_val=48000.0
+            )
+            if int(rate_num) not in VALID_HWREF_PLAY_RATES:
+                raise ValueError(
+                    f"voice.duplex.hwref_play_rate must be one of {sorted(VALID_HWREF_PLAY_RATES)}"
+                )
 
     vision_cfg = cfg.get("vision", {})
     if vision_cfg:
@@ -910,6 +990,11 @@ def validate_config(cfg: dict[str, Any]) -> list[str]:
                 raise ValueError(
                     f"ai.realtime.protocol_version must be one of {sorted(VALID_O5_PROTOCOL_VERSIONS)}"
                 )
+            audio_fmt = str(rt_cfg.get("audio_output_format", "auto")).strip().lower()
+            if audio_fmt not in VALID_AUDIO_OUTPUT_FORMATS:
+                raise ValueError(
+                    f"ai.realtime.audio_output_format must be one of {sorted(VALID_AUDIO_OUTPUT_FORMATS)}"
+                )
             echo_mode = str(rt_cfg.get("echo_mode", "auto")).strip().lower()
             if echo_mode not in VALID_ECHO_MODES:
                 raise ValueError(
@@ -1020,7 +1105,7 @@ def _apply_picoclaw_fallback(cfg: dict[str, Any], picoclaw_dir: Path | None) -> 
             if protocol != "o5_realtime":
                 ai_cfg["model"] = str(chosen.get("model") or ai_cfg.get("model") or "MiniCPM-V-4.7-35B-A3B").strip()
             elif not str(ai_cfg.get("model") or "").strip():
-                ai_cfg["model"] = "MiniCPM-o-5.0"
+                ai_cfg["model"] = "MiniCPM-o-5.5"
             ai_cfg["api_key"] = chosen_key
             ai_cfg["auth_mode"] = "bearer"
 
@@ -1177,6 +1262,10 @@ def _normalize_config_types(cfg: dict[str, Any]) -> dict[str, Any]:
     if isinstance(v_cfg, dict):
         if "mic_dig_gain" in v_cfg:
             v_cfg["mic_dig_gain"] = int(float(v_cfg["mic_dig_gain"]))
+        if "local_speaker_gain" in v_cfg:
+            v_cfg["local_speaker_gain"] = _try_coerce_float(v_cfg["local_speaker_gain"])
+            if isinstance(v_cfg["local_speaker_gain"], float) and v_cfg["local_speaker_gain"].is_integer():
+                v_cfg["local_speaker_gain"] = int(v_cfg["local_speaker_gain"])
         for fkey in ("offline_threshold", "record_max_s", "silence_stop_s", "silence_threshold_db"):
             if fkey in v_cfg:
                 v_cfg[fkey] = float(v_cfg[fkey])

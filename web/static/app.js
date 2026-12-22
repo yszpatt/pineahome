@@ -512,7 +512,7 @@
         <div class="card-head">
           <div>
             <h3>多模态对话与视觉大模型 (o5 Realtime / OpenAI 兼容)</h3>
-            <p class="text-xs muted">默认全切 MiniCPM-o-5.0 实时全模态对话；保留 chat_completions 作为局域网/旧接口高级兼容回退</p>
+            <p class="text-xs muted">默认全切 MiniCPM-o-5.5 实时全模态对话；保留 chat_completions 作为局域网/旧接口高级兼容回退</p>
           </div>
           <div class="chip-row">
             <button type="button" class="btn btn-secondary btn-sm" id="ai-test-btn">测试当前模型参数</button>
@@ -557,9 +557,9 @@
           })}
           <div class="field">
             <label for="ai-model">模型名称 (model)</label>
-            <input id="ai-model" type="text" value="${esc(ai.model || "")}" placeholder="MiniCPM-o-5.0" />
+            <input id="ai-model" type="text" value="${esc(ai.model || "")}" placeholder="MiniCPM-o-5.5" />
             <div class="chip-row">
-              <button type="button" class="btn btn-ghost btn-sm" data-aimodel="MiniCPM-o-5.0" data-aiprotocol="o5_realtime" data-airealtime="wss://api.modelbest.cn/v1/realtime">MiniCPM-o-5.0 (默认实时)</button>
+              <button type="button" class="btn btn-ghost btn-sm" data-aimodel="MiniCPM-o-5.5" data-aiprotocol="o5_realtime" data-airealtime="wss://api.modelbest.cn/v1/realtime">MiniCPM-o-5.5 (默认实时)</button>
               <button type="button" class="btn btn-ghost btn-sm" data-aimodel="MiniCPM-V-4.7-35B-A3B" data-aiprotocol="chat_completions">MiniCPM-V-4.7-35B-A3B (HTTP)</button>
               <button type="button" class="btn btn-ghost btn-sm" data-aimodel="MiniCPM-o-2.6" data-aiprotocol="chat_completions">MiniCPM-o-2.6 (HTTP)</button>
               <button type="button" class="btn btn-ghost btn-sm" data-aimodel="qwen2.5-vl" data-aiprotocol="chat_completions">qwen2.5-vl (局域网)</button>
@@ -644,6 +644,14 @@
                 <option value="4" ${String(rt.protocol_version) === "4" ? "selected" : ""}>4 — 兼容</option>
                 <option value="3" ${String(rt.protocol_version) === "3" ? "selected" : ""}>3 — 旧版</option>
                 <option value="auto" ${String(rt.protocol_version) === "auto" ? "selected" : ""}>auto</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="ai-rt-audio-fmt">下行音频解码 (audio_output_format)</label>
+              <select id="ai-rt-audio-fmt">
+                <option value="auto" ${(rt.audio_output_format || "auto") === "auto" ? "selected" : ""}>auto — 自动识别 f32le/pcm16（推荐）</option>
+                <option value="f32le" ${rt.audio_output_format === "f32le" ? "selected" : ""}>f32le — 24kHz float32 (MiniCPM-o-5.5)</option>
+                <option value="pcm16" ${rt.audio_output_format === "pcm16" ? "selected" : ""}>pcm16 — 24kHz S16_LE</option>
               </select>
             </div>
             <div class="field">
@@ -773,6 +781,7 @@
     $("ai-rt-mode").addEventListener("change", (e) => { rt.mode = e.target.value; markDirty(); });
     $("ai-rt-input-mode").addEventListener("change", (e) => { rt.input_mode = e.target.value; markDirty(); });
     $("ai-rt-proto-ver").addEventListener("change", (e) => { rt.protocol_version = e.target.value; markDirty(); });
+    $("ai-rt-audio-fmt").addEventListener("change", (e) => { rt.audio_output_format = e.target.value; markDirty(); });
     $("ai-rt-voice").addEventListener("input", (e) => { rt.voice = e.target.value.trim(); markDirty(); });
     $("ai-rt-echo-mode").addEventListener("change", (e) => { rt.echo_mode = e.target.value; markDirty(); });
     $("ai-rt-output-vol").addEventListener("input", (e) => { rt.output_volume = Number(e.target.value || 0); markDirty(); });
@@ -925,15 +934,65 @@
       <div class="card">
         <div class="card-head">
           <div>
-            <h3>TTS 语音播报与音箱路由</h3>
-            <p class="text-xs muted">支持本机提示音与 Home Assistant 局域网音箱播报告警</p>
+            <h3>TTS 语音播报与本机扬声器</h3>
+            <p class="text-xs muted">支持本机静态 WAV（离线零延迟）、VoxCPM2 实时合成、aplay 提示音与 HA 音箱告警</p>
           </div>
           <div class="chip-row">
+            <select id="tts-static-prompt" style="max-width:170px;">
+              <option value="welcome_home">welcome_home</option>
+              <option value="auto_leave">auto_leave</option>
+              <option value="auto_leave_warning">auto_leave_warning</option>
+              <option value="mode_guard_on">mode_guard_on</option>
+              <option value="mode_guard_off">mode_guard_off</option>
+              <option value="pet_on_sofa">pet_on_sofa</option>
+              <option value="leave_audit">leave_audit</option>
+              <option value="fall_guard">fall_guard</option>
+            </select>
+            <button type="button" class="btn btn-secondary btn-sm" id="tts-test-static">试听静态WAV</button>
+            <button type="button" class="btn btn-secondary btn-sm" id="tts-test-voxcpm-probe">探测VoxCPM2</button>
+            <button type="button" class="btn btn-secondary btn-sm" id="tts-test-voxcpm-play">试听VoxCPM2</button>
             <button type="button" class="btn btn-secondary btn-sm" id="tts-test-local">播放本机提示音</button>
             <button type="button" class="btn btn-secondary btn-sm" id="tts-test-ha">播报音箱测试句</button>
           </div>
         </div>
         <div class="grid-3">
+          <label class="switch-line">
+            <span><strong>启用本机扬声器 (local_speaker_enabled)</strong></span>
+            <input id="v-local-speaker" type="checkbox" ${v.local_speaker_enabled !== false ? "checked" : ""} />
+          </label>
+          <div class="field">
+            <label for="v-speaker-gain">本机扬声器数字增益: <span id="v-speaker-gain-val">${esc(v.local_speaker_gain ?? 45)}</span> / 90</label>
+            <input id="v-speaker-gain" type="range" min="0" max="90" step="1" value="${esc(v.local_speaker_gain ?? 45)}" />
+          </div>
+          <div class="field">
+            <label for="v-guard-prompt-mode">守护提示音模式 (guard_prompt_mode)</label>
+            <select id="v-guard-prompt-mode">
+              <option value="static_wav" ${(v.guard_prompt_mode || "static_wav") === "static_wav" ? "selected" : ""}>static_wav — 静态 WAV 优先（推荐）</option>
+              <option value="voxcpm2" ${v.guard_prompt_mode === "voxcpm2" ? "selected" : ""}>voxcpm2 — 云端实时合成</option>
+              <option value="ha_speaker" ${v.guard_prompt_mode === "ha_speaker" ? "selected" : ""}>ha_speaker — HA 小爱音箱</option>
+              <option value="off" ${v.guard_prompt_mode === "off" ? "selected" : ""}>off — 关闭守护语音</option>
+            </select>
+          </div>
+          <label class="switch-line">
+            <span><strong>动态文案回退 VoxCPM2</strong></span>
+            <input id="v-voxcpm-fallback" type="checkbox" ${v.voxcpm_dynamic_fallback !== false ? "checked" : ""} />
+          </label>
+          <div class="field">
+            <label for="v-audio-assets-dir">静态音频目录 (audio_assets_dir)</label>
+            <input id="v-audio-assets-dir" type="text" value="${esc(v.audio_assets_dir || "assets/audio")}" placeholder="assets/audio" />
+          </div>
+          <div class="field">
+            <label for="v-duplex-route">hwref 路由 (duplex.hwref_route, 0~4)</label>
+            <input id="v-duplex-route" type="number" min="0" max="4" step="1" value="${esc(((v.duplex || {}).hwref_route) ?? 3)}" />
+          </div>
+          <div class="field">
+            <label for="v-duplex-play-rate">hwref 播放采样率 (hwref_play_rate)</label>
+            <select id="v-duplex-play-rate">
+              <option value="48000" ${Number(((v.duplex || {}).hwref_play_rate) ?? 48000) === 48000 ? "selected" : ""}>48000 Hz（与官方一致）</option>
+              <option value="24000" ${Number(((v.duplex || {}).hwref_play_rate) ?? 48000) === 24000 ? "selected" : ""}>24000 Hz</option>
+              <option value="16000" ${Number(((v.duplex || {}).hwref_play_rate) ?? 48000) === 16000 ? "selected" : ""}>16000 Hz</option>
+            </select>
+          </div>
           <div class="field">
             <label for="v-speaker">播报音箱实体 (speaker_entity)</label>
             <div class="field-row">
@@ -1001,6 +1060,18 @@
       });
     });
 
+    const dup = v.duplex || (v.duplex = { hwref_route: 3, hwref_play_rate: 48000 });
+    $("v-local-speaker").addEventListener("change", (e) => { v.local_speaker_enabled = e.target.checked; markDirty(); });
+    $("v-speaker-gain").addEventListener("input", (e) => {
+      v.local_speaker_gain = Number(e.target.value);
+      $("v-speaker-gain-val").textContent = String(v.local_speaker_gain);
+      markDirty();
+    });
+    $("v-guard-prompt-mode").addEventListener("change", (e) => { v.guard_prompt_mode = e.target.value; markDirty(); });
+    $("v-voxcpm-fallback").addEventListener("change", (e) => { v.voxcpm_dynamic_fallback = e.target.checked; markDirty(); });
+    $("v-audio-assets-dir").addEventListener("input", (e) => { v.audio_assets_dir = e.target.value.trim(); markDirty(); });
+    $("v-duplex-route").addEventListener("input", (e) => { dup.hwref_route = Number(e.target.value || 0); markDirty(); });
+    $("v-duplex-play-rate").addEventListener("change", (e) => { dup.hwref_play_rate = Number(e.target.value || 48000); markDirty(); });
     $("v-speaker").addEventListener("input", (e) => { v.speaker_entity = e.target.value.trim(); markDirty(); });
     $("v-speaker-pick").addEventListener("click", () => {
       openEntityPicker("media_player", (ent) => {
@@ -1013,6 +1084,9 @@
     $("v-pref-ha").addEventListener("change", (e) => { v.prefer_ha_speaker_for_alerts = e.target.checked; markDirty(); });
 
     $("voice-test-asr").addEventListener("click", () => runDiagnostic("asr"));
+    $("tts-test-static").addEventListener("click", () => runTtsTest("static_wav", { prompt_id: $("tts-static-prompt").value }));
+    $("tts-test-voxcpm-probe").addEventListener("click", () => runTtsTest("voxcpm2_probe", { play: false }));
+    $("tts-test-voxcpm-play").addEventListener("click", () => runTtsTest("voxcpm2_probe", { play: true }));
     $("tts-test-local").addEventListener("click", () => runTtsTest("local_tone"));
     $("tts-test-ha").addEventListener("click", () => runTtsTest("ha_speaker"));
   }
@@ -2303,18 +2377,23 @@
     renderCurrentTab();
   }
 
-  async function runTtsTest(mode) {
+  async function runTtsTest(mode, extraBody) {
     state.diagResults.tts = { loading: true };
     renderVoiceTab();
     try {
       const v = (state.draft && state.draft.voice) || {};
+      const payload = Object.assign({
+        mode,
+        speaker_entity: v.speaker_entity,
+        tts_service: v.tts_service
+      }, extraBody || {});
+      if (mode === "voxcpm2_probe") {
+        payload.api_key = state.secretInputs["ai.api_key"];
+        payload.clear_api_key = state.clearSecrets.has("ai.api_key");
+      }
       state.diagResults.tts = await apiFetch("/api/test/tts", {
         method: "POST",
-        body: JSON.stringify({
-          mode,
-          speaker_entity: v.speaker_entity,
-          tts_service: v.tts_service
-        })
+        body: JSON.stringify(payload)
       });
     } catch (err) {
       state.diagResults.tts = { ok: false, error: err.message };

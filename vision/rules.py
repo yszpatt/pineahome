@@ -30,6 +30,7 @@ class RuleTrigger:
     vlm_prompt: str
     speech: str
     scene_id: str | None = None
+    prompt_id: str = ""
     actions: list[dict[str, Any]] = field(default_factory=list)
     meta: dict[str, Any] = field(default_factory=dict)
 
@@ -283,8 +284,13 @@ class SpatialRuleEngine:
                     severity="info",
                     require_vlm=False,
                     vlm_prompt="",
-                    speech=str(al_cfg.get("speech", "") or ""),
+                    speech=str(
+                        al_cfg["speech"]
+                        if "speech" in al_cfg and al_cfg.get("speech") is not None
+                        else "已进入离家守护模式"
+                    ),
                     scene_id=str(al_cfg.get("scene_id", "scene.leave_home") or "").strip() or None,
+                    prompt_id="auto_leave",
                     meta={"elapsed_s": round(elapsed, 1), "threshold_s": al_threshold_s},
                 )
             )
@@ -304,8 +310,13 @@ class SpatialRuleEngine:
                     severity="info",
                     require_vlm=False,
                     vlm_prompt="",
-                    speech="",
+                    speech=str(
+                        al_cfg["warn_speech"]
+                        if "warn_speech" in al_cfg and al_cfg.get("warn_speech") is not None
+                        else "客厅无人，即将进入离家守护模式"
+                    ),
                     scene_id=None,
+                    prompt_id="auto_leave_warning",
                     meta={
                         "remaining_s": rem_int,
                         "elapsed_s": round(elapsed, 1),
@@ -419,6 +430,7 @@ class SpatialRuleEngine:
                             vlm_prompt=str(wh_cfg.get("vlm_prompt", "")),
                             speech=str(wh_cfg.get("speech", "欢迎回家")),
                             scene_id=wh_cfg.get("scene_id") or None,
+                            prompt_id="welcome_home",
                         )
                     )
                 self._absent_since = None
@@ -514,6 +526,7 @@ class SpatialRuleEngine:
                             vlm_prompt=str(wh_cfg.get("vlm_prompt", "")),
                             speech=str(wh_cfg.get("speech", "欢迎回家")),
                             scene_id=wh_cfg.get("scene_id") or None,
+                            prompt_id="welcome_home",
                             meta={"from_away": True, "turn_on_light": True},
                         )
                     )
@@ -567,6 +580,7 @@ class SpatialRuleEngine:
                                     vlm_prompt=str(wh_cfg.get("vlm_prompt", "")),
                                     speech=str(wh_cfg.get("speech", "欢迎回家")),
                                     scene_id=None,
+                                    prompt_id="welcome_home",
                                     meta={"from_away": False, "turn_on_light": False},
                                 )
                             )
@@ -583,6 +597,7 @@ class SpatialRuleEngine:
                                 vlm_prompt=str(wh_cfg.get("vlm_prompt", "")),
                                 speech=str(wh_cfg.get("speech", "欢迎回家")),
                                 scene_id=wh_cfg.get("scene_id") or None,
+                                prompt_id="welcome_home",
                                 meta={"from_away": False, "turn_on_light": True},
                             )
                         )
@@ -631,7 +646,8 @@ class SpatialRuleEngine:
                             severity="warning",
                             require_vlm=bool(pet_cfg.get("require_vlm", True)),
                             vlm_prompt=str(pet_cfg.get("vlm_prompt", "")),
-                            speech=str(pet_cfg.get("speech", "请不要爬上沙发哦")),
+                            speech=str(pet_cfg.get("speech", "检测到宠物上沙发，请注意哦")),
+                            prompt_id="pet_on_sofa",
                         )
                     )
                 self._pet_sofa_since = None
@@ -666,7 +682,8 @@ class SpatialRuleEngine:
                             severity="alert",
                             require_vlm=bool(fall_cfg.get("require_vlm", True)),
                             vlm_prompt=str(fall_cfg.get("vlm_prompt", "")),
-                            speech=str(fall_cfg.get("speech", "检测到人员可能跌倒，请问您还好吗？")),
+                            speech=str(fall_cfg.get("speech", "检测到客厅可能有人员跌倒，请问您还好吗？")),
+                            prompt_id="fall_guard",
                         )
                     )
                 self._fall_since = None

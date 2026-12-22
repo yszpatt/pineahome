@@ -254,12 +254,16 @@ class VisionPipeline:
                 "离家防呆提醒",
                 msg,
                 speech=dispatch_speech,
+                prompt_id="leave_audit",
                 arming_mode=self._current_arming_mode(),
             )
         else:
             self.store.push_alert("离家防呆提醒", msg, severity="warning", source="vision")
             if dispatch_speech and self.tts is not None:
-                self.tts.speak(dispatch_speech, priority="alert")
+                try:
+                    self.tts.speak(dispatch_speech, priority="alert", prompt_id="leave_audit")
+                except TypeError:
+                    self.tts.speak(dispatch_speech, priority="alert")
         return forgotten
 
     # ---------------- Camera Lifecycle (AX_POOL Safe) ----------------
@@ -798,7 +802,7 @@ class VisionPipeline:
             updates["last_vlm_summary"] = summary
         self.store.update_vision(**updates)
         arming_mode = self._current_arming_mode()
-        dispatch_speech = "" if trig.rule_id == "auto_leave_warning" else speech
+        prompt_id = str(getattr(trig, "prompt_id", "") or trig.rule_id or "").strip()
         if self.dispatcher is not None:
             self.dispatcher.dispatch(
                 "rule_trigger",
@@ -806,7 +810,8 @@ class VisionPipeline:
                 trig.severity,
                 trig.title,
                 summary,
-                speech=dispatch_speech,
+                speech=speech,
+                prompt_id=prompt_id,
                 arming_mode=arming_mode,
                 vlm_used=vlm_used,
                 vlm_confirmed=vlm_confirmed,
@@ -814,9 +819,12 @@ class VisionPipeline:
             )
         else:
             self.store.push_alert(trig.title, summary, severity=trig.severity, source="vision")
-            if dispatch_speech and self.tts is not None:
+            if speech and self.tts is not None:
                 priority = "alert" if trig.severity in ("warning", "alert") else "normal"
-                self.tts.speak(dispatch_speech, priority=priority)
+                try:
+                    self.tts.speak(speech, priority=priority, prompt_id=prompt_id)
+                except TypeError:
+                    self.tts.speak(speech, priority=priority)
         self.bus.publish(
             "vision.rule_triggered",
             {

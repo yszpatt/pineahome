@@ -875,15 +875,20 @@ class ScenesRulesTests(unittest.TestCase):
             severity="info",
             require_vlm=False,
             vlm_prompt="",
-            speech="should be suppressed",
+            speech="客厅无人，即将进入离家守护模式",
             scene_id=None,
+            prompt_id="auto_leave_warning",
         )
         ctrl.vision._finalize_trigger(
             warn_trig, warn_trig.reason, warn_trig.speech,
             vlm_used=False, vlm_confirmed=False, degraded=False,
         )
         sess.post.assert_not_called()
-        tts_spy.speak.assert_not_called()
+        tts_spy.speak.assert_called_once_with(
+            "客厅无人，即将进入离家守护模式",
+            priority="normal",
+            prompt_id="auto_leave_warning",
+        )
         self.assertEqual(ctrl.store.arming_mode, "home")
         self.assertFalse(ctrl.store.snapshot()["screen_awake"])
 

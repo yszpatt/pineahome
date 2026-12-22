@@ -200,7 +200,7 @@ def post_chat_completions(
 
 def build_realtime_ws_url(
     realtime_url: str,
-    model: str = "MiniCPM-o-5.0",
+    model: str = "MiniCPM-o-5.5",
     omni_mode: str = "video",
     protocol_version: str = "5",
     mode: str = "full_duplex",

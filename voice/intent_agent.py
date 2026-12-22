@@ -122,7 +122,8 @@ class VoiceIntentAgent:
         low = text.lower()
         if (
             not text
-            or low in ("minicpm-o-5.0", "minicpm-o5-realtime")
+            or low in ("minicpm-o-5.5", "minicpm-o-5.0", "minicpm-o5-realtime")
+            or low.startswith("minicpm-o-5.")
             or low.endswith("-realtime")
         ):
             return ""

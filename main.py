@@ -227,7 +227,7 @@ class PineaHomeController:
         )
         self._restore_arming_state()
 
-        self.tts = TTSRouter(cfg, self.ha, self.audio, self.store, self.bus)
+        self.tts = TTSRouter(cfg, self.ha, self.audio, self.store, self.bus, base_dir=self.base_dir)
         self.dispatcher = AlertDispatcher(
             self.store,
             event_store=self.event_store,
@@ -330,7 +330,13 @@ class PineaHomeController:
             if mode in VALID_ARMING_MODES:
                 self.set_arming_mode(mode, source=source)
 
-    def set_arming_mode(self, mode: str, source: str = "manual") -> str:
+    def set_arming_mode(
+        self,
+        mode: str,
+        source: str = "manual",
+        *,
+        announce: bool | None = None,
+    ) -> str:
         """Validate and hot-switch vision arming mode (home / away / night)."""
         normalized = str(mode or "").strip().lower()
         if normalized not in VALID_ARMING_MODES:
@@ -371,6 +377,39 @@ class PineaHomeController:
                 )
             except Exception as exc:
                 logger.warning("Failed persisting arming_mode=%s: %s", normalized, exc)
+            should_announce = (
+                announce is True
+                or (
+                    announce is None
+                    and self._services_started
+                    and source not in ("startup", "config_reload")
+                    and not str(source or "").startswith("vision:")
+                )
+            )
+            if should_announce and self.tts is not None:
+                if prev_mode == "home" and normalized in ("away", "night"):
+                    pid, prompt_txt = "mode_guard_on", "已开启守护模式"
+                elif prev_mode in ("away", "night") and normalized == "home":
+                    pid, prompt_txt = "mode_guard_off", "已关闭守护模式"
+                else:
+                    pid, prompt_txt = "", ""
+                if pid:
+                    def _speak_mode_change(p: str = pid, t: str = prompt_txt) -> None:
+                        try:
+                            self.tts.speak(t, priority="normal", prompt_id=p)
+                        except TypeError:
+                            self.tts.speak(t, priority="normal")
+                        except Exception as exc:
+                            logger.debug("Arming mode prompt failed: %s", exc)
+
+                    if announce is True and not self._services_started:
+                        _speak_mode_change()
+                    else:
+                        threading.Thread(
+                            target=_speak_mode_change,
+                            name="pinea-mode-prompt",
+                            daemon=True,
+                        ).start()
         self.bus.publish("vision.arming_changed", {"arming_mode": normalized, "source": source})
         return normalized
 
@@ -637,6 +676,7 @@ class PineaHomeController:
             vision_pipeline=self.vision,
             wake_listener=self.wake_listener,
             vlm_client=self.vlm,
+            audio_mgr=self.audio,
             manage_wake=False,
             on_state=self._on_realtime_state,
         )

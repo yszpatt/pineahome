@@ -121,20 +121,20 @@ class O5HandshakeAuthTests(unittest.TestCase):
     def test_build_realtime_ws_url_sets_model_and_preserves_query(self) -> None:
         url = build_realtime_ws_url(
             "wss://api.modelbest.cn/v1/realtime?foo=bar",
-            model="MiniCPM-o-5.0",
+            model="MiniCPM-o-5.5",
         )
-        self.assertIn("model=MiniCPM-o-5.0", url)
+        self.assertIn("model=MiniCPM-o-5.5", url)
         self.assertIn("foo=bar", url)
         url2 = build_realtime_ws_url(
             "wss://api.modelbest.cn/v1/realtime?model=old-model",
-            model="MiniCPM-o-5.0",
+            model="MiniCPM-o-5.5",
         )
         self.assertEqual(url2.count("model="), 1)
-        self.assertIn("model=MiniCPM-o-5.0", url2)
-        self.assertEqual(DEFAULT_MODEL, "MiniCPM-o-5.0")
+        self.assertIn("model=MiniCPM-o-5.5", url2)
+        self.assertEqual(DEFAULT_MODEL, "MiniCPM-o-5.5")
         self.assertEqual(
             build_realtime_ws_url("wss://api.modelbest.cn/v1/realtime"),
-            "wss://api.modelbest.cn/v1/realtime?model=MiniCPM-o-5.0",
+            "wss://api.modelbest.cn/v1/realtime?model=MiniCPM-o-5.5",
         )
         with self.assertRaises(ValueError):
             build_realtime_ws_url("http://api.modelbest.cn/v1/realtime", model="m")
@@ -350,10 +350,124 @@ class O5CodecTests(unittest.TestCase):
             }
         )
         self.assertIsInstance(ev, AudioDeltaEvent)
+        self.assertEqual(ev.source_format, "f32le")
         vals = struct.unpack("<4h", ev.pcm16)
         self.assertEqual(vals[0], 0)
         self.assertAlmostEqual(vals[1], 16384, delta=2)
         self.assertAlmostEqual(vals[2], -16384, delta=2)
+
+    def test_v5_auto_detects_96000b_f32le_including_quiet_waveform_and_silence(self) -> None:
+        import math
+
+        codec = O5ProtocolCodec("5", audio_output_format="auto")
+        # 24000 samples (1s @ 24kHz) quiet 440Hz sine wave mimicking real MiniCPM-o-5.5 output (max=0.0009).
+        samples = [0.0009 * math.sin(2.0 * math.pi * 440.0 * i / 24000.0) for i in range(24000)]
+        raw_f32 = struct.pack(f"<{len(samples)}f", *samples)
+        self.assertEqual(len(raw_f32), 96000)
+        ev = codec.parse_server_event(
+            {
+                "type": "response.output.delta",
+                "kind": "audio",
+                "audio": base64.b64encode(raw_f32).decode(),
+            }
+        )
+        self.assertIsInstance(ev, AudioDeltaEvent)
+        self.assertEqual(ev.source_format, "f32le")
+        self.assertEqual(len(ev.pcm16), 48000)
+        pcm_vals = struct.unpack("<24000h", ev.pcm16)
+        self.assertLess(max(abs(v) for v in pcm_vals), 40)
+
+        # 96000B of zeros in v5 auto should decode as 1s 48000B PCM16 silence (not 2s slow silence).
+        ev_zero = codec.parse_server_event(
+            {
+                "type": "response.output.delta",
+                "kind": "audio",
+                "audio": base64.b64encode(b"\x00" * 96000).decode(),
+            }
+        )
+        self.assertIsInstance(ev_zero, AudioDeltaEvent)
+        self.assertEqual(ev_zero.source_format, "f32le")
+        self.assertEqual(len(ev_zero.pcm16), 48000)
+
+        # Smooth 48000B PCM16 sine wave must remain decoded as pcm16.
+        pcm_sine = struct.pack(
+            "<24000h",
+            *(int(12000 * math.sin(2.0 * math.pi * 440.0 * i / 24000.0)) for i in range(24000)),
+        )
+        ev_pcm = codec.parse_server_event(
+            {
+                "type": "response.output.delta",
+                "kind": "audio",
+                "audio": base64.b64encode(pcm_sine).decode(),
+            }
+        )
+        self.assertIsInstance(ev_pcm, AudioDeltaEvent)
+        self.assertEqual(ev_pcm.source_format, "pcm16")
+        self.assertEqual(ev_pcm.pcm16, pcm_sine)
+
+    def test_audio_explicit_format_clamping_and_boundaries(self) -> None:
+        # Event-explicit format overrides codec audio_output_format.
+        codec_f32 = O5ProtocolCodec("5", audio_output_format="f32le")
+        pcm16 = struct.pack("<4h", 0, 1000, -1000, 2000)
+        ev_override = codec_f32.parse_server_event(
+            {
+                "type": "response.output.delta",
+                "kind": "audio",
+                "format": "pcm16",
+                "audio": base64.b64encode(pcm16).decode(),
+            }
+        )
+        self.assertIsInstance(ev_override, AudioDeltaEvent)
+        self.assertEqual(ev_override.source_format, "pcm16")
+        self.assertEqual(ev_override.pcm16, pcm16)
+
+        # Clamping out-of-range floats, NaN, and Inf prevents wrap/overflow clipping.
+        raw_extreme = struct.pack("<4f", 2.5, -3.0, float("nan"), float("inf"))
+        ev_clamp = codec_f32.parse_server_event(
+            {
+                "type": "response.output.delta",
+                "kind": "audio",
+                "format": "f32le",
+                "audio": base64.b64encode(raw_extreme).decode(),
+            }
+        )
+        self.assertIsInstance(ev_clamp, AudioDeltaEvent)
+        self.assertEqual(struct.unpack("<4h", ev_clamp.pcm16), (32767, -32768, 0, 0))
+
+        # Codec audio_output_format="pcm16" skips auto-detect.
+        codec_pcm = O5ProtocolCodec("5", audio_output_format="pcm16")
+        ev_forced = codec_pcm.parse_server_event(
+            {
+                "type": "response.output.delta",
+                "kind": "audio",
+                "audio": base64.b64encode(raw_extreme).decode(),
+            }
+        )
+        self.assertIsInstance(ev_forced, AudioDeltaEvent)
+        self.assertEqual(ev_forced.source_format, "pcm16")
+        self.assertEqual(ev_forced.pcm16, raw_extreme)
+
+        # Odd-length PCM16 and non-multiple-of-4 float32 yield invalid_audio ErrorEvent.
+        err_odd = codec_pcm.parse_server_event(
+            {
+                "type": "response.output.delta",
+                "kind": "audio",
+                "audio": base64.b64encode(b"\x01\x02\x03").decode(),
+            }
+        )
+        self.assertIsInstance(err_odd, ErrorEvent)
+        self.assertEqual(err_odd.code, "invalid_audio")
+
+        err_f32_len = codec_f32.parse_server_event(
+            {
+                "type": "response.output.delta",
+                "kind": "audio",
+                "format": "f32le",
+                "audio": base64.b64encode(b"\x01\x02").decode(),
+            }
+        )
+        self.assertIsInstance(err_f32_len, ErrorEvent)
+        self.assertEqual(err_f32_len.code, "invalid_audio")
 
     def test_placeholder_jpeg_is_valid_marker_bytes(self) -> None:
         self.assertTrue(PLACEHOLDER_JPEG_BYTES.startswith(b"\xff\xd8"))

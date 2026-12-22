@@ -28,6 +28,8 @@ from config import (
 from core.alert_dispatcher import is_quiet_now
 from core.watchdog import collect_system_health
 from vision.vlm_client import is_cloud_upload_allowed
+from voice.tts_router import DEFAULT_PROMPT_TEXTS, VALID_PROMPT_ID_RE
+from voice.voxcpm_client import VoxCPMClient, parse_wav_bytes, redact_secret_text
 from web.diagnostics import (
     list_available_local_models,
     probe_o5_realtime,
@@ -586,6 +588,12 @@ class WebAdminServer:
                     "last_backend": ctrl.asr.last_backend,
                     "last_online": ctrl.asr.last_online,
                     "speaker_entity": ctrl.tts.speaker_entity,
+                    "local_speaker_enabled": bool(getattr(ctrl.audio, "local_speaker_enabled", True)),
+                    "local_speaker_gain": int(getattr(ctrl.audio, "local_speaker_gain", 45)),
+                    "guard_prompt_mode": str(getattr(ctrl.tts, "guard_prompt_mode", "static_wav")),
+                    "voxcpm_dynamic_fallback": bool(getattr(ctrl.tts, "voxcpm_dynamic_fallback", True)),
+                    "audio_assets_dir": str((cfg.get("voice") or {}).get("audio_assets_dir", "assets/audio")),
+                    "duplex": dict((cfg.get("voice") or {}).get("duplex") or {"hwref_route": 3, "hwref_play_rate": 48000}),
                     "wake_word": {
                         "enabled": wl.enabled,
                         "available": wl.available,
@@ -599,6 +607,7 @@ class WebAdminServer:
                     "protocol": getattr(ctrl.vlm, "protocol", str(ai_cfg.get("protocol", "o5_realtime"))),
                     "realtime_url": str(ai_cfg.get("realtime_url", "")),
                     "realtime_enabled": bool((ai_cfg.get("realtime") or {}).get("enabled", True)) if isinstance(ai_cfg.get("realtime"), dict) else True,
+                    "audio_output_format": str((ai_cfg.get("realtime") or {}).get("audio_output_format", "auto")) if isinstance(ai_cfg.get("realtime"), dict) else "auto",
                     "realtime_state": (
                         ctrl.get_realtime_state()
                         if hasattr(ctrl, "get_realtime_state")
@@ -675,6 +684,12 @@ class WebAdminServer:
                 "asr_mode": v_cfg.get("asr_mode", "auto"),
                 "asr_url": v_cfg.get("asr_url", ""),
                 "speaker_entity": v_cfg.get("speaker_entity", ""),
+                "local_speaker_enabled": bool(v_cfg.get("local_speaker_enabled", True)),
+                "local_speaker_gain": int(v_cfg.get("local_speaker_gain", 45)),
+                "guard_prompt_mode": str(v_cfg.get("guard_prompt_mode", "static_wav")),
+                "voxcpm_dynamic_fallback": bool(v_cfg.get("voxcpm_dynamic_fallback", True)),
+                "audio_assets_dir": str(v_cfg.get("audio_assets_dir", "assets/audio")),
+                "duplex": dict(v_cfg.get("duplex") or {"hwref_route": 3, "hwref_play_rate": 48000}),
                 "wake_word": {
                     "enabled": bool(w_cfg.get("enabled", False)),
                     "available": False,
@@ -688,6 +703,7 @@ class WebAdminServer:
                 "protocol": ai_cfg.get("protocol", "o5_realtime"),
                 "realtime_url": ai_cfg.get("realtime_url", ""),
                 "realtime_enabled": bool(((ai_cfg.get("realtime") or {}).get("enabled", True))),
+                "audio_output_format": str(((ai_cfg.get("realtime") or {}).get("audio_output_format", "auto"))),
                 "realtime_state": "idle",
                 "api_base": ai_cfg.get("api_base", ""),
                 "configured": bool(
@@ -859,7 +875,7 @@ class WebAdminServer:
         return {
             "realtime_url": str(body.get("realtime_url") or ai_cfg.get("realtime_url") or "").strip(),
             "api_base": str(body.get("api_base") or ai_cfg.get("api_base") or "").strip(),
-            "model": str(body.get("model") or ai_cfg.get("model") or "MiniCPM-o-5.0").strip(),
+            "model": str(body.get("model") or ai_cfg.get("model") or "MiniCPM-o-5.5").strip(),
             "api_key": api_key,
             "auth_mode": str(ai_cfg.get("auth_mode", "") or "").strip(),
             "device_signer": signer,
@@ -922,10 +938,105 @@ class WebAdminServer:
         return HTTPStatus.OK, res
 
     def handle_test_tts(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
-        if self.controller is None:
-            return HTTPStatus.BAD_REQUEST, {"ok": False, "error": "独立预览模式下不支持播放硬件测试音"}
         mode = str(body.get("mode") or "local_tone").strip().lower()
+        cfg = self.get_effective_config()
         ctrl = self.controller
+        if mode == "static_wav":
+            pid = str(body.get("prompt_id") or "welcome_home").strip().lower()
+            if not pid or not VALID_PROMPT_ID_RE.match(pid):
+                return HTTPStatus.BAD_REQUEST, {"ok": False, "error": f"非法 prompt_id: {pid}"}
+            dry_run = bool(body.get("dry_run", False))
+            raw_dir = str((cfg.get("voice") or {}).get("audio_assets_dir", "assets/audio") or "assets/audio")
+            assets_dir = Path(raw_dir)
+            if not assets_dir.is_absolute():
+                assets_dir = self.base_dir / assets_dir
+            try:
+                assets_root = assets_dir.resolve()
+                wav_path = (assets_root / f"{pid}.wav").resolve()
+                if assets_root not in wav_path.parents:
+                    return HTTPStatus.BAD_REQUEST, {"ok": False, "error": "非法静态音频路径"}
+            except OSError as exc:
+                return HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)}
+            if not wav_path.is_file():
+                return HTTPStatus.NOT_FOUND, {"ok": False, "mode": "static_wav", "prompt_id": pid, "error": f"未找到静态提示音: {pid}.wav"}
+            try:
+                wav_bytes = wav_path.read_bytes()
+                pcm, sr, ch, sw = parse_wav_bytes(wav_bytes)
+                duration_s = round(len(pcm) / float(max(1, sr * ch * sw)), 3)
+            except Exception as exc:
+                return HTTPStatus.OK, {"ok": False, "mode": "static_wav", "prompt_id": pid, "error": f"WAV 格式无效: {exc}"}
+            if dry_run:
+                return HTTPStatus.OK, {
+                    "ok": True,
+                    "mode": "static_wav",
+                    "prompt_id": pid,
+                    "sample_rate": sr,
+                    "duration_s": duration_s,
+                    "bytes": len(wav_bytes),
+                    "played": False,
+                    "message": f"静态提示音 {pid}.wav 校验正常 ({sr}Hz · {duration_s:.2f}s)",
+                }
+            if ctrl is None:
+                return HTTPStatus.BAD_REQUEST, {"ok": False, "error": "独立预览模式下不支持播放硬件测试音"}
+            ok = bool(ctrl.audio.play_wav_file(wav_path, priority="normal"))
+            return HTTPStatus.OK, {
+                "ok": ok,
+                "mode": "static_wav",
+                "prompt_id": pid,
+                "sample_rate": sr,
+                "duration_s": duration_s,
+                "bytes": len(wav_bytes),
+                "played": ok,
+                "message": (
+                    f"已播放静态提示音 {pid}.wav ({sr}Hz · {duration_s:.2f}s)"
+                    if ok
+                    else "本机音频当前忙、被静音或不可用"
+                ),
+            }
+        if mode == "voxcpm2_probe":
+            want_play = bool(body.get("play", False))
+            if want_play and ctrl is None:
+                return HTTPStatus.BAD_REQUEST, {"ok": False, "error": "独立预览模式下不支持播放硬件测试音"}
+            msg = str(body.get("message") or DEFAULT_PROMPT_TEXTS.get("welcome_home", "你好，欢迎回家")).strip()
+            api_key = self._resolve_draft_secret(body, "api_key", "ai", "api_key", "clear_api_key")
+            signer = None
+            if ctrl is not None and not api_key:
+                signer = getattr(getattr(ctrl, "vlm", None), "device_signer", None)
+            client = VoxCPMClient(
+                cfg,
+                api_key=api_key,
+                device_signer=signer,
+                session=self.diag_session,
+            )
+            try:
+                res = client.synthesize(msg)
+            except Exception as exc:
+                return HTTPStatus.OK, {
+                    "ok": False,
+                    "mode": "voxcpm2_probe",
+                    "played": False,
+                    "error": redact_secret_text(exc, api_key),
+                }
+            played = False
+            if want_play and ctrl is not None:
+                played = bool(ctrl.audio.play_wav_bytes(res.wav_bytes, priority="normal"))
+            return HTTPStatus.OK, {
+                "ok": True,
+                "mode": "voxcpm2_probe",
+                "latency_ms": res.latency_ms,
+                "first_chunk_ms": res.first_chunk_ms,
+                "sample_rate": res.sample_rate,
+                "duration_s": res.duration_s,
+                "bytes": len(res.wav_bytes),
+                "played": played,
+                "message": (
+                    f"VoxCPM2 合成成功 (首包 {res.first_chunk_ms}ms · 总耗时 {res.latency_ms}ms · "
+                    f"{res.sample_rate}Hz · {res.duration_s:.2f}s"
+                    + (" · 已播报)" if played else ")")
+                ),
+            }
+        if ctrl is None:
+            return HTTPStatus.BAD_REQUEST, {"ok": False, "error": "独立预览模式下不支持播放硬件测试音"}
         if mode == "local_tone":
             ok = bool(ctrl.audio.play_tone("ok"))
             return HTTPStatus.OK, {"ok": ok, "message": "本机提示音已播放" if ok else "本机音频当前忙或不可用"}

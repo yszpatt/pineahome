@@ -33,6 +33,7 @@ recordings/
 *.sqlite3-shm
 *.log
 *.wav
+!assets/audio/*.wav
 *.mp4
 *.avi
 
