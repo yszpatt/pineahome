@@ -188,12 +188,20 @@
 
   function startPolling() {
     stopPolling();
-    if (state.tab !== "overview" || document.visibilityState !== "visible") return;
-    state.pollTimer = setInterval(() => {
-      if (state.tab === "overview" && document.visibilityState === "visible") {
-        refreshStatus();
-      }
-    }, 5000);
+    if (document.visibilityState !== "visible") return;
+    if (state.tab === "overview") {
+      state.pollTimer = setInterval(() => {
+        if (state.tab === "overview" && document.visibilityState === "visible") {
+          refreshStatus();
+        }
+      }, 5000);
+    } else if (state.tab === "vision") {
+      state.pollTimer = setInterval(() => {
+        if (state.tab === "vision" && document.visibilityState === "visible") {
+          refreshVisionLiveBanner();
+        }
+      }, 3000);
+    }
   }
 
   function stopPolling() {
@@ -218,11 +226,11 @@
     if (tabId === "overview") {
       refreshStatus();
       startPolling();
+    } else if (tabId === "vision") {
+      refreshVisionRuntime();
+      startPolling();
     } else {
       stopPolling();
-      if (tabId === "vision") {
-        refreshVisionRuntime();
-      }
     }
   }
 
@@ -1539,6 +1547,81 @@
     </svg>`;
   }
 
+  function formatCountdownSec(sec) {
+    const s = Math.max(0, Math.round(Number(sec || 0)));
+    if (s >= 60) {
+      const m = Math.floor(s / 60);
+      const r = s % 60;
+      return r > 0 ? (m + "分" + r + "秒 (" + s + "s)") : (m + "分 (" + s + "s)");
+    }
+    return s + "秒";
+  }
+
+  function formatAutoLeaveLive(ctx) {
+    const data = ctx || {};
+    const awayPending = Boolean(data.away_pending);
+    const elapsed = Number(data.no_person_elapsed_s || 0);
+    const rem = data.auto_leave_remaining_s;
+    const guardRem = Number(data.post_leave_guard_remaining_s || 0);
+    const threshold = Number(data.auto_leave_threshold_s || 300);
+    const reason = String(data.auto_leave_paused_reason || "");
+
+    if (guardRem > 0) {
+      return {
+        label: "曝光静默保护",
+        value: "剩余 " + Math.ceil(guardRem) + "秒",
+        sub: "已离家 · 静默期内忽略伪人框"
+      };
+    }
+    if (rem !== null && rem !== undefined) {
+      return {
+        label: awayPending ? "短时离场观察 (AWAY_PENDING)" : "自动离家倒计时",
+        value: formatCountdownSec(rem),
+        sub: "已持续无人 " + Math.round(elapsed) + "秒 · 阈值 " + Math.round(threshold) + "秒"
+      };
+    }
+    const reasonMap = {
+      disabled: ["已禁用", "当前不会自动切离家或关灯"],
+      already_away: ["已离家 (away)", "等待持续确认有人返回开灯"],
+      night: ["夜间暂停", "night 模式下暂停自动离家"],
+      quiet_hours: ["静音暂停", "静音时段内暂停自动离家"],
+      person_present: ["有人在场", awayPending ? "短时离场观察中" : "当前正常在家，未开始离家计时"],
+      standalone: ["独立预览", "无实时视觉运行态"]
+    };
+    const info = reasonMap[reason] || ["待命", "等待视觉帧更新"];
+    return { label: "自动离家状态", value: info[0], sub: info[1] };
+  }
+
+  function updateVisionLiveDom(ctx) {
+    const liveBox = $("vis-auto-leave-live");
+    if (liveBox) {
+      const info = formatAutoLeaveLive(ctx);
+      liveBox.innerHTML = `
+        <span class="metric-label">${esc(info.label)}</span>
+        <span class="metric-value" style="font-size:16px;">${esc(info.value)}</span>
+        <span class="metric-sub">${esc(info.sub)}</span>
+      `;
+    }
+    const armPill = $("vis-arming-pill");
+    if (armPill && ctx && ctx.arming_mode) {
+      armPill.textContent = "当前布防: " + ctx.arming_mode;
+    }
+  }
+
+  async function refreshVisionLiveBanner() {
+    try {
+      const ctx = await apiFetch("/api/vision/context");
+      if (ctx) {
+        state.visionContext = ctx;
+        if (state.tab === "vision") {
+          updateVisionLiveDom(ctx);
+        }
+      }
+    } catch (err) {
+      // ignore transient runtime polling errors
+    }
+  }
+
   function renderVisionTab() {
     const root = $("tab-vision");
     const vis = state.draft.vision || {};
@@ -1595,10 +1678,12 @@
     `).join("");
 
     const wh = rules.welcome_home || {};
+    const al = rules.auto_leave || (rules.auto_leave = {});
     const pet = rules.pet_on_sofa || {};
     const leave = rules.leave_audit || {};
     const fall = rules.fall_guard || {};
     const leaveEntities = Array.isArray(leave.check_entities) ? leave.check_entities : (leave.check_entities = []);
+    const liveInfo = formatAutoLeaveLive(ctx);
 
     root.innerHTML = `
       <div class="card">
@@ -1631,7 +1716,7 @@
             <p class="text-xs muted">按布防模式控制云端口径；局域网地址始终本地处理，画面绝不落盘</p>
           </div>
           <div class="chip-row">
-            <span class="pill pill-teal">当前布防: ${esc(currentArming)}</span>
+            <span class="pill pill-teal" id="vis-arming-pill">当前布防: ${esc(currentArming)}</span>
             <button type="button" class="btn btn-secondary btn-sm" data-arm-mode="home">在家 home</button>
             <button type="button" class="btn btn-secondary btn-sm" data-arm-mode="away">离家 away</button>
             <button type="button" class="btn btn-secondary btn-sm" data-arm-mode="night">夜间 night</button>
@@ -1663,6 +1748,11 @@
             <span class="metric-value" style="font-size:16px;">${Number(ctx.motion_score || 0).toFixed(3)} · 余 ${esc(ctx.budget_remaining ?? "--")}</span>
             <span class="metric-sub">${esc(ctx.last_vlm_summary || "暂无 VLM 摘要")}</span>
           </div>
+          <div class="metric-box" id="vis-auto-leave-live">
+            <span class="metric-label">${esc(liveInfo.label)}</span>
+            <span class="metric-value" style="font-size:16px;">${esc(liveInfo.value)}</span>
+            <span class="metric-sub">${esc(liveInfo.sub)}</span>
+          </div>
         </div>
       </div>
 
@@ -1692,9 +1782,13 @@
             <input id="r-wh-en" type="checkbox" ${wh.enabled ? "checked" : ""} />
           </div>
           <div class="grid-2">
-            <div class="field"><label>无人判定时长 (秒)</label><input id="r-wh-abs" type="number" min="5" value="${esc(wh.absence_threshold_s ?? 180)}" /></div>
-            <div class="field"><label>冷却时间 (秒)</label><input id="r-wh-cd" type="number" min="5" value="${esc(wh.cooldown_s ?? 300)}" /></div>
+            <div class="field"><label>无人判定时长 (秒)</label><input id="r-wh-abs" type="number" min="0" value="${esc(wh.absence_threshold_s ?? 180)}" /></div>
+            <div class="field"><label>冷却时间 (秒)</label><input id="r-wh-cd" type="number" min="0" value="${esc(wh.cooldown_s ?? 300)}" /></div>
           </div>
+          <label class="switch-line">
+            <span>仅在离家模式 (away) 返回时自动开灯 (only_turn_on_from_away)</span>
+            <input id="r-wh-away-only" type="checkbox" ${wh.only_turn_on_from_away !== false ? "checked" : ""} />
+          </label>
           <div class="field">
             <label>联动触发场景</label>
             <div class="field-row">
@@ -1703,6 +1797,41 @@
             </div>
           </div>
           <div class="field"><label>欢迎播报语</label><input id="r-wh-sp" type="text" value="${esc(wh.speech || "")}" /></div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <h4>自动离家 (auto_leave)</h4>
+            <input id="r-al-en" type="checkbox" ${al.enabled !== false ? "checked" : ""} />
+          </div>
+          <div id="r-al-err" class="diag-box err hidden"></div>
+          <div class="grid-2">
+            <div class="field">
+              <label for="r-al-th">自动离家时长 (秒)</label>
+              <input id="r-al-th" type="number" min="30" step="10" value="${esc(al.threshold_s ?? 300)}" />
+              <span class="text-xs muted">默认 300s (5 分钟) 方便测试，稳定后建议改为 1800s (30 分钟)</span>
+            </div>
+            <div class="field">
+              <label for="r-al-confirm">有人确认防抖 (秒)</label>
+              <input id="r-al-confirm" type="number" min="0" step="0.5" value="${esc(al.person_confirm_s ?? 2.0)}" />
+            </div>
+          </div>
+          <div class="grid-3">
+            <div class="field"><label for="r-al-guard">关灯后静默期 (秒)</label><input id="r-al-guard" type="number" min="0" step="1" value="${esc(al.post_leave_guard_s ?? 20)}" /></div>
+            <div class="field"><label for="r-al-cd">离家冷却 (秒)</label><input id="r-al-cd" type="number" min="0" step="10" value="${esc(al.cooldown_s ?? 600)}" /></div>
+            <div class="field"><label for="r-al-warn">关灯前提醒 (秒, 0 关闭)</label><input id="r-al-warn" type="number" min="0" step="5" value="${esc(al.pre_off_warn_s ?? 60)}" /></div>
+          </div>
+          <label class="switch-line"><span>忽略宠物，仅按人判定 (ignore_pets)</span><input id="r-al-pets" type="checkbox" ${al.ignore_pets !== false ? "checked" : ""} /></label>
+          <label class="switch-line"><span>夜间模式暂停 (pause_in_night)</span><input id="r-al-night" type="checkbox" ${al.pause_in_night !== false ? "checked" : ""} /></label>
+          <label class="switch-line"><span>静音时段暂停 (pause_in_quiet_hours)</span><input id="r-al-quiet" type="checkbox" ${al.pause_in_quiet_hours !== false ? "checked" : ""} /></label>
+          <div class="field">
+            <label for="r-al-sc">联动触发场景</label>
+            <div class="field-row">
+              <input id="r-al-sc" type="text" class="mono" value="${esc(al.scene_id || "scene.leave_home")}" />
+              <button type="button" class="btn btn-secondary btn-sm" id="r-al-pick">选择</button>
+            </div>
+          </div>
+          <div class="field"><label for="r-al-sp">离家播报语 (留空静默，仅记录屏幕/时间线)</label><input id="r-al-sp" type="text" placeholder="留空表示静默不播报" value="${esc(al.speech || "")}" /></div>
         </div>
 
         <div class="card">
@@ -1805,12 +1934,50 @@
       markDirty();
     }));
 
-    $("r-wh-en").addEventListener("change", (e) => { wh.enabled = e.target.checked; markDirty(); });
-    $("r-wh-abs").addEventListener("input", (e) => { wh.absence_threshold_s = Number(e.target.value || 180); markDirty(); });
-    $("r-wh-cd").addEventListener("input", (e) => { wh.cooldown_s = Number(e.target.value || 300); markDirty(); });
+    const parseNum = (v) => (v === "" ? 0 : Number(v));
+    const syncAutoLeaveError = () => {
+      const box = $("r-al-err");
+      if (!box) return;
+      const alTh = Number(al.threshold_s ?? 300);
+      const whAbs = Number(wh.absence_threshold_s ?? 180);
+      const alEn = al.enabled !== false;
+      const whEn = Boolean(wh.enabled);
+      let errMsg = "";
+      if (!Number.isFinite(alTh) || alTh < 30) {
+        errMsg = "自动离家时长 (threshold_s) 必须为不小于 30 秒的数字";
+      } else if (alEn && whEn && Number.isFinite(whAbs) && alTh <= whAbs) {
+        errMsg = "自动离家时长 (" + alTh + "s) 必须大于迎宾无人判定时长 (" + whAbs + "s)";
+      }
+      if (errMsg) {
+        box.textContent = errMsg;
+        box.classList.remove("hidden");
+      } else {
+        box.textContent = "";
+        box.classList.add("hidden");
+      }
+    };
+    syncAutoLeaveError();
+
+    $("r-wh-en").addEventListener("change", (e) => { wh.enabled = e.target.checked; syncAutoLeaveError(); markDirty(); });
+    $("r-wh-abs").addEventListener("input", (e) => { wh.absence_threshold_s = parseNum(e.target.value); syncAutoLeaveError(); markDirty(); });
+    $("r-wh-cd").addEventListener("input", (e) => { wh.cooldown_s = parseNum(e.target.value); markDirty(); });
+    $("r-wh-away-only").addEventListener("change", (e) => { wh.only_turn_on_from_away = e.target.checked; markDirty(); });
     $("r-wh-sc").addEventListener("input", (e) => { wh.scene_id = e.target.value.trim(); markDirty(); });
     $("r-wh-sp").addEventListener("input", (e) => { wh.speech = e.target.value; markDirty(); });
     $("r-wh-pick").addEventListener("click", () => openEntityPicker("scene", (ent) => { wh.scene_id = ent.entity_id; markDirty(); renderVisionTab(); }));
+
+    $("r-al-en").addEventListener("change", (e) => { al.enabled = e.target.checked; syncAutoLeaveError(); markDirty(); });
+    $("r-al-th").addEventListener("input", (e) => { al.threshold_s = parseNum(e.target.value); syncAutoLeaveError(); markDirty(); });
+    $("r-al-confirm").addEventListener("input", (e) => { al.person_confirm_s = parseNum(e.target.value); markDirty(); });
+    $("r-al-guard").addEventListener("input", (e) => { al.post_leave_guard_s = parseNum(e.target.value); markDirty(); });
+    $("r-al-cd").addEventListener("input", (e) => { al.cooldown_s = parseNum(e.target.value); markDirty(); });
+    $("r-al-warn").addEventListener("input", (e) => { al.pre_off_warn_s = parseNum(e.target.value); markDirty(); });
+    $("r-al-pets").addEventListener("change", (e) => { al.ignore_pets = e.target.checked; markDirty(); });
+    $("r-al-night").addEventListener("change", (e) => { al.pause_in_night = e.target.checked; markDirty(); });
+    $("r-al-quiet").addEventListener("change", (e) => { al.pause_in_quiet_hours = e.target.checked; markDirty(); });
+    $("r-al-sc").addEventListener("input", (e) => { al.scene_id = e.target.value.trim(); markDirty(); });
+    $("r-al-sp").addEventListener("input", (e) => { al.speech = e.target.value; markDirty(); });
+    $("r-al-pick").addEventListener("click", () => openEntityPicker("scene", (ent) => { al.scene_id = ent.entity_id; markDirty(); renderVisionTab(); }));
 
     $("r-pet-en").addEventListener("change", (e) => { pet.enabled = e.target.checked; markDirty(); });
     $("r-pet-roi").addEventListener("input", (e) => { pet.roi = e.target.value.trim(); markDirty(); });
@@ -2233,6 +2400,9 @@
     document.addEventListener("visibilitychange", () => {
       if (document.visibilityState === "visible" && state.tab === "overview") {
         refreshStatus();
+        startPolling();
+      } else if (document.visibilityState === "visible" && state.tab === "vision") {
+        refreshVisionLiveBanner();
         startPolling();
       } else {
         stopPolling();

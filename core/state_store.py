@@ -64,6 +64,12 @@ class StateStore:
                 (cfg.get("vision", {}).get("monitor", {}) or {}).get("arming_mode", "home")
                 or "home"
             ).strip().lower(),
+            "away_pending": False,
+            "no_person_elapsed_s": 0.0,
+            "auto_leave_remaining_s": None,
+            "auto_leave_paused_reason": "",
+            "post_leave_guard_remaining_s": 0.0,
+            "mode_changed_at": 0.0,
             "detections": [],
             "last_summary": "等待客厅画面检测...",
             "last_vlm_summary": "",
@@ -116,6 +122,12 @@ class StateStore:
         return False
 
     # ---------------- HA state ----------------
+    @property
+    def arming_mode(self) -> str:
+        with self._lock:
+            mode = str(self.vision_status.get("arming_mode", "home") or "home").strip().lower()
+            return mode if mode in ("home", "away", "night") else "home"
+
     def set_ha_connection(self, connected: bool, mode: str, error: str = "") -> None:
         with self._lock:
             self.ha_connected = connected

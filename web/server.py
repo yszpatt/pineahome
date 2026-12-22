@@ -25,6 +25,7 @@ from config import (
     sanitize_config_for_api,
     save_local_config,
 )
+from core.alert_dispatcher import is_quiet_now
 from core.watchdog import collect_system_health
 from vision.vlm_client import is_cloud_upload_allowed
 from web.diagnostics import (
@@ -318,7 +319,7 @@ class _WebAdminHandler(BaseHTTPRequestHandler):
                     self._send_json(status, payload)
                     return
 
-                if method == "GET" and path == "/api/vision/context":
+                if method == "GET" and path in ("/api/vision/context", "/api/vision/status"):
                     status, payload = admin.get_vision_context()
                     self._send_json(status, payload)
                     return
@@ -545,6 +546,15 @@ class WebAdminServer:
             wl = ctrl.wake_listener
             wake_running = bool(wl._thread is not None and wl._thread.is_alive())
             ai_cfg = cfg.get("ai", {})
+            schedule_cfg = (cfg.get("vision") or {}).get("schedule") or {}
+            vision_out = dict(summary["vision_status"])
+            if hasattr(ctrl, "rules") and hasattr(ctrl.rules, "status_snapshot"):
+                vision_out.update(
+                    ctrl.rules.status_snapshot(
+                        arming_mode=ctrl.store.arming_mode,
+                        is_quiet_hours=is_quiet_now(schedule_cfg),
+                    )
+                )
             return {
                 "ok": True,
                 "standalone": False,
@@ -568,7 +578,7 @@ class WebAdminServer:
                     "last_scene_result": summary.get("last_scene_result"),
                     "standby_timeout_s": ctrl.standby_timeout_s,
                 },
-                "vision": summary["vision_status"],
+                "vision": vision_out,
                 "voice": {
                     **summary["voice_status"],
                     "asr_mode": ctrl.asr.asr_mode,
@@ -646,6 +656,11 @@ class WebAdminServer:
                 "arming_mode": str(
                     (cfg.get("vision", {}).get("monitor", {}) or {}).get("arming_mode", "home")
                 ),
+                "away_pending": False,
+                "no_person_elapsed_s": 0.0,
+                "auto_leave_remaining_s": None,
+                "auto_leave_paused_reason": "standalone",
+                "post_leave_guard_remaining_s": 0.0,
                 "rules": {
                     rid: bool(rc.get("enabled", False))
                     for rid, rc in cfg.get("vision", {}).get("rules", {}).items()
@@ -944,6 +959,14 @@ class WebAdminServer:
                 "ok": True,
                 "privacy_mode": False,
                 "arming_mode": arming,
+                "away_pending": False,
+                "no_person_elapsed_s": 0.0,
+                "auto_leave_remaining_s": None,
+                "auto_leave_enabled": bool(((v_cfg.get("rules") or {}).get("auto_leave") or {}).get("enabled", True)),
+                "auto_leave_threshold_s": float(((v_cfg.get("rules") or {}).get("auto_leave") or {}).get("threshold_s", 300.0)),
+                "auto_leave_paused_reason": "standalone",
+                "post_leave_guard_remaining_s": 0.0,
+                "mode_changed_at": 0.0,
                 "active": False,
                 "mode": "standalone",
                 "fps": 0.0,
@@ -1014,7 +1037,7 @@ class WebAdminServer:
             }
         if self.controller is not None:
             try:
-                applied = self.controller.set_arming_mode(mode)
+                applied = self.controller.set_arming_mode(mode, source="web")
             except ValueError as exc:
                 return HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)}
             return HTTPStatus.OK, {"ok": True, "arming_mode": applied}
@@ -1040,6 +1063,8 @@ class WebAdminServer:
                 "error": "Standalone mode cannot run vision Q&A",
             }
         ctrl = self.controller
+        if hasattr(ctrl, "rules") and hasattr(ctrl.rules, "record_activity"):
+            ctrl.rules.record_activity()
         cfg = self.get_effective_config()
         snap = ctrl.store.snapshot()
         arming_mode = str(

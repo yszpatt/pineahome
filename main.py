@@ -16,7 +16,7 @@ if str(APP_ROOT) not in sys.path:
 from config import VALID_ARMING_MODES, load_config
 from core.alert_dispatcher import AlertDispatcher
 from core.event_bus import EventBus
-from core.state_store import StateStore
+from core.state_store import StateStore, _scene_for_arming_mode
 from core.watchdog import SystemWatchdog
 from ha.client import HomeAssistantClient
 from ha.tools import HAToolExecutor
@@ -225,6 +225,7 @@ class PineaHomeController:
             max_events=int(storage_cfg.get("max_events", 500) or 500),
             retention_days=int(storage_cfg.get("retention_days", 7) if storage_cfg.get("retention_days") is not None else 7),
         )
+        self._restore_arming_state()
 
         self.tts = TTSRouter(cfg, self.ha, self.audio, self.store, self.bus)
         self.dispatcher = AlertDispatcher(
@@ -273,23 +274,67 @@ class PineaHomeController:
         self.standby_timeout_s = float(cfg.get("device", {}).get("standby_timeout_s", 120))
         self.last_interaction_ts = pytime.monotonic()
 
+    def _restore_arming_state(self) -> None:
+        """Restore persisted arming_mode and seed hysteresis timer to boot time."""
+        boot_mono = pytime.monotonic()
+        restored_mode = ""
+        restored_ts = 0.0
+        try:
+            persisted = self.event_store.get_runtime_state("arming_mode")
+            if isinstance(persisted, dict):
+                raw_val = persisted.get("value")
+                if isinstance(raw_val, dict):
+                    cand = str(raw_val.get("mode") or "").strip().lower()
+                    restored_ts = float(raw_val.get("mode_changed_at") or persisted.get("updated_at") or 0.0)
+                else:
+                    cand = str(raw_val or "").strip().lower()
+                    restored_ts = float(persisted.get("updated_at") or 0.0)
+                if cand in VALID_ARMING_MODES:
+                    restored_mode = cand
+        except Exception as exc:
+            logger.warning("Failed restoring persisted arming_mode: %s", exc)
+
+        if restored_mode:
+            self.cfg.setdefault("vision", {}).setdefault("monitor", {})["arming_mode"] = restored_mode
+            self.store.update_vision(arming_mode=restored_mode, mode_changed_at=restored_ts)
+            mapped_scene = _scene_for_arming_mode(self.cfg, restored_mode)
+            if mapped_scene:
+                self.store.set_active_scene(mapped_scene)
+            active_mode = restored_mode
+        else:
+            active_mode = self.store.arming_mode
+
+        self.rules.on_arming_mode_changed(active_mode, now=boot_mono, source="startup")
+        rule_st = self.rules.status_snapshot(now=boot_mono, arming_mode=active_mode)
+        self.store.update_vision(
+            away_pending=rule_st["away_pending"],
+            no_person_elapsed_s=rule_st["no_person_elapsed_s"],
+            auto_leave_remaining_s=rule_st["auto_leave_remaining_s"],
+            auto_leave_paused_reason=rule_st["auto_leave_paused_reason"],
+            post_leave_guard_remaining_s=rule_st["post_leave_guard_remaining_s"],
+        )
+
     def _on_scene_triggered_arming(self, event: Any) -> None:
         scene_id = str(event.payload.get("scene_id") or "").strip()
+        source = str(event.payload.get("source") or "scene").strip()
         if scene_id:
             self.store.set_active_scene(scene_id, result=event.payload)
         scene_map = self.cfg.get("vision", {}).get("monitor", {}).get("scene_arming_map", {})
         if isinstance(scene_map, dict) and scene_id in scene_map:
             mode = str(scene_map.get(scene_id) or "").strip().lower()
             if mode in VALID_ARMING_MODES:
-                self.set_arming_mode(mode)
+                self.set_arming_mode(mode, source=source)
 
-    def set_arming_mode(self, mode: str) -> str:
+    def set_arming_mode(self, mode: str, source: str = "manual") -> str:
         """Validate and hot-switch vision arming mode (home / away / night)."""
         normalized = str(mode or "").strip().lower()
         if normalized not in VALID_ARMING_MODES:
             raise ValueError(f"arming_mode must be one of {sorted(VALID_ARMING_MODES)}")
+        prev_mode = self.store.arming_mode
+        now_mono = pytime.monotonic()
+        now_wall = pytime.time()
         self.cfg.setdefault("vision", {}).setdefault("monitor", {})["arming_mode"] = normalized
-        self.store.update_vision(arming_mode=normalized)
+        self.store.update_vision(arming_mode=normalized, mode_changed_at=now_wall)
         scene_map = self.cfg.get("vision", {}).get("monitor", {}).get("scene_arming_map", {})
         if isinstance(scene_map, dict):
             cur_scene = str(self.store.snapshot().get("active_scene") or "").strip()
@@ -298,12 +343,32 @@ class PineaHomeController:
                     if str(mapped or "").strip().lower() == normalized:
                         self.store.set_active_scene(str(sid).strip())
                         break
-        self.bus.publish("vision.arming_changed", {"arming_mode": normalized})
+        self.rules.on_arming_mode_changed(normalized, now=now_mono, source=source)
+        rule_st = self.rules.status_snapshot(now=now_mono, arming_mode=normalized)
+        self.store.update_vision(
+            away_pending=rule_st["away_pending"],
+            no_person_elapsed_s=rule_st["no_person_elapsed_s"],
+            auto_leave_remaining_s=rule_st["auto_leave_remaining_s"],
+            auto_leave_paused_reason=rule_st["auto_leave_paused_reason"],
+            post_leave_guard_remaining_s=rule_st["post_leave_guard_remaining_s"],
+        )
+        if normalized != prev_mode:
+            try:
+                self.event_store.set_runtime_state(
+                    "arming_mode",
+                    {"mode": normalized, "mode_changed_at": now_wall, "source": source},
+                    updated_at=now_wall,
+                )
+            except Exception as exc:
+                logger.warning("Failed persisting arming_mode=%s: %s", normalized, exc)
+        self.bus.publish("vision.arming_changed", {"arming_mode": normalized, "source": source})
         return normalized
 
     def trigger_scene(self, scene_id: str, source: str = "manual") -> dict[str, Any]:
         """Trigger a scene with bound local actions, arming sync, and toast feedback."""
         sid = str(scene_id or "").strip()
+        if not str(source or "").strip().lower().startswith("vision:") and sid != "scene.leave_home":
+            self.rules.record_activity()
         prev_toast = self.store.snapshot().get("active_toast")
         prev_toast_id = prev_toast.get("id") if isinstance(prev_toast, dict) else None
         res = self.tools.execute("ha_trigger_scene", {"scene_id": sid, "source": source})
@@ -495,6 +560,7 @@ class PineaHomeController:
 
         self.store.set_screen_awake(True)
         self.last_interaction_ts = pytime.monotonic()
+        self.rules.record_activity(self.last_interaction_ts)
         mode = "realtime" if self._realtime_enabled() else "legacy"
         self.store.update_voice(
             open=True,
@@ -672,6 +738,26 @@ class PineaHomeController:
         self.last_interaction_ts = pytime.monotonic()
         if not action or action == "noop":
             return
+        if action in (
+            "wake",
+            "switch_tab",
+            "select_room",
+            "cycle_room",
+            "open_device_sheet",
+            "close_device_sheet",
+            "toggle_privacy",
+            "start_voice",
+            "toggle_rule",
+            "set_fill_light",
+            "manual_vlm_review",
+            "refresh_ha",
+            "toggle_entity",
+            "light_brightness",
+            "climate_temp",
+            "cover_action",
+            "lock_action",
+        ):
+            self.rules.record_activity(self.last_interaction_ts)
         if action == "wake":
             self.store.set_screen_awake(True)
             return

@@ -707,6 +707,77 @@ class WebAdminTests(unittest.TestCase):
                 srv.stop()
                 ctrl.close()
 
+    def test_auto_leave_config_save_validation_and_vision_status_fields(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self._make_temp_cfg_dir(tmp, {"home_assistant": {"token": "ha-al-tok"}})
+            cfg = load_config(root, picoclaw_dir=None, modelbest_dir=None)
+            ctrl = PineaHomeController(cfg, base_dir=root)
+            srv = WebAdminServer(
+                ctrl,
+                base_dir=root,
+                host="127.0.0.1",
+                port=0,
+                picoclaw_dir=None,
+                modelbest_dir=None,
+                diag_session=_FakeDiagSession(),
+            )
+            port = srv.start()
+            base = f"http://127.0.0.1:{port}"
+            try:
+                # Status and vision context/status endpoints expose live hysteresis fields.
+                for endpoint in ("/api/vision/context", "/api/vision/status"):
+                    st, _, raw = _http_call(f"{base}{endpoint}")
+                    self.assertEqual(st, 200)
+                    payload = json.loads(raw.decode("utf-8"))
+                    self.assertIn("away_pending", payload)
+                    self.assertIn("no_person_elapsed_s", payload)
+                    self.assertIn("auto_leave_remaining_s", payload)
+                    self.assertIn("auto_leave_paused_reason", payload)
+                    self.assertEqual(payload["auto_leave_threshold_s"], 300.0)
+
+                st_status, _, raw_status = _http_call(f"{base}/api/status")
+                self.assertEqual(st_status, 200)
+                vis_status = json.loads(raw_status.decode("utf-8"))["vision"]
+                self.assertIn("away_pending", vis_status)
+                self.assertIn("no_person_elapsed_s", vis_status)
+                self.assertIn("auto_leave_remaining_s", vis_status)
+
+                # Invalid auto_leave threshold (< 30 and <= absence_threshold_s) rejected with 400.
+                st_cfg, _, cfg_raw = _http_call(f"{base}/api/config")
+                self.assertEqual(st_cfg, 200)
+                base_cfg = json.loads(cfg_raw.decode("utf-8"))["config"]
+                self.assertTrue(base_cfg["vision"]["rules"]["welcome_home"]["only_turn_on_from_away"])
+                self.assertEqual(base_cfg["vision"]["rules"]["auto_leave"]["threshold_s"], 300)
+
+                bad_low = json.loads(json.dumps(base_cfg))
+                bad_low["vision"]["rules"]["auto_leave"]["threshold_s"] = 10
+                st_low, _, _ = _http_call(f"{base}/api/config", method="POST", body={"config": bad_low})
+                self.assertEqual(st_low, 400)
+
+                bad_order = json.loads(json.dumps(base_cfg))
+                bad_order["vision"]["rules"]["auto_leave"]["threshold_s"] = 180
+                st_order, _, _ = _http_call(f"{base}/api/config", method="POST", body={"config": bad_order})
+                self.assertEqual(st_order, 400)
+
+                # Valid update (e.g. 1800s and disabling pre-off warning + toggling only_turn_on_from_away) hot-reloads.
+                good = json.loads(json.dumps(base_cfg))
+                good["vision"]["rules"]["auto_leave"]["threshold_s"] = 1800
+                good["vision"]["rules"]["auto_leave"]["pre_off_warn_s"] = 0
+                good["vision"]["rules"]["auto_leave"]["ignore_pets"] = False
+                good["vision"]["rules"]["welcome_home"]["only_turn_on_from_away"] = False
+                st_ok, _, ok_raw = _http_call(f"{base}/api/config", method="POST", body={"config": good})
+                self.assertEqual(st_ok, 200)
+                saved = json.loads(ok_raw.decode("utf-8"))["config"]
+                self.assertEqual(saved["vision"]["rules"]["auto_leave"]["threshold_s"], 1800.0)
+                self.assertEqual(saved["vision"]["rules"]["auto_leave"]["pre_off_warn_s"], 0.0)
+                self.assertFalse(saved["vision"]["rules"]["auto_leave"]["ignore_pets"])
+                self.assertFalse(saved["vision"]["rules"]["welcome_home"]["only_turn_on_from_away"])
+                self.assertEqual(ctrl.rules.rules_cfg["auto_leave"]["threshold_s"], 1800.0)
+                self.assertFalse(ctrl.rules.rules_cfg["welcome_home"]["only_turn_on_from_away"])
+            finally:
+                srv.stop()
+                ctrl.close()
+
 
 if __name__ == "__main__":
     unittest.main()

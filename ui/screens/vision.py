@@ -25,6 +25,7 @@ RGB_PRIVACY = (134, 76, 160)
 
 _RULE_SHORT_NAMES = {
     "welcome_home": "回家亮灯",
+    "auto_leave": "自动离家",
     "pet_on_sofa": "宠物看护",
     "leave_audit": "离家巡检",
     "fall_guard": "跌倒守护",

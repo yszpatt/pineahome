@@ -8,6 +8,7 @@ import threading
 import time
 from typing import Any
 
+from core.alert_dispatcher import is_quiet_now
 from core.event_bus import EventBus
 from core.state_store import StateStore
 from ha.tools import HAToolExecutor
@@ -192,9 +193,21 @@ class VisionPipeline:
         self._on_privacy_mode_changed(bool(event.payload.get("enabled")))
 
     def _on_scene_triggered(self, event: Any) -> None:
-        scene_id = event.payload.get("scene_id")
+        payload = event.payload if isinstance(event.payload, dict) else {}
+        scene_id = payload.get("scene_id")
         if scene_id == "scene.leave_home":
-            self.run_leave_audit()
+            source = str(payload.get("source") or "").strip().lower()
+            handled_turn_off = {
+                str(act.get("entity_id") or "").strip()
+                for act in (payload.get("actions") or [])
+                if isinstance(act, dict)
+                and str(act.get("service") or "").strip().lower() == "turn_off"
+                and str(act.get("entity_id") or "").strip()
+            }
+            self.run_leave_audit(
+                exclude_entities=handled_turn_off,
+                silent=(source == "vision:auto_leave"),
+            )
 
     def _current_arming_mode(self) -> str:
         try:
@@ -208,14 +221,24 @@ class VisionPipeline:
         mode = str(monitor.get("arming_mode", "home") or "home").strip().lower()
         return mode if mode in ("home", "away", "night") else "home"
 
-    def run_leave_audit(self) -> list[dict[str, str]]:
+    def run_leave_audit(
+        self,
+        *,
+        exclude_entities: set[str] | None = None,
+        silent: bool = False,
+    ) -> list[dict[str, str]]:
         """Check configured lights/windows when leaving home."""
         forgotten = audit_leave_home(self.store.snapshot_entities(), self.cfg)
+        if exclude_entities:
+            forgotten = [
+                item for item in forgotten if item.get("entity_id") not in exclude_entities
+            ]
         if not forgotten:
             return []
         names = "、".join(item["name"] for item in forgotten[:4])
         msg = f"离家巡检发现尚未关闭：{names}"
         self.store.update_vision(last_summary=msg, last_event_ts=time.time())
+        dispatch_speech = "" if silent else msg
         if self.dispatcher is not None:
             self.dispatcher.dispatch(
                 "leave_audit",
@@ -223,13 +246,13 @@ class VisionPipeline:
                 "warning",
                 "离家防呆提醒",
                 msg,
-                speech=msg,
+                speech=dispatch_speech,
                 arming_mode=self._current_arming_mode(),
             )
         else:
             self.store.push_alert("离家防呆提醒", msg, severity="warning", source="vision")
-            if self.tts is not None:
-                self.tts.speak(msg, priority="alert")
+            if dispatch_speech and self.tts is not None:
+                self.tts.speak(dispatch_speech, priority="alert")
         return forgotten
 
     # ---------------- Camera Lifecycle (AX_POOL Safe) ----------------
@@ -768,6 +791,7 @@ class VisionPipeline:
             updates["last_vlm_summary"] = summary
         self.store.update_vision(**updates)
         arming_mode = self._current_arming_mode()
+        dispatch_speech = "" if trig.rule_id == "auto_leave_warning" else speech
         if self.dispatcher is not None:
             self.dispatcher.dispatch(
                 "rule_trigger",
@@ -775,7 +799,7 @@ class VisionPipeline:
                 trig.severity,
                 trig.title,
                 summary,
-                speech=speech,
+                speech=dispatch_speech,
                 arming_mode=arming_mode,
                 vlm_used=vlm_used,
                 vlm_confirmed=vlm_confirmed,
@@ -783,9 +807,9 @@ class VisionPipeline:
             )
         else:
             self.store.push_alert(trig.title, summary, severity=trig.severity, source="vision")
-            if speech and self.tts is not None:
+            if dispatch_speech and self.tts is not None:
                 priority = "alert" if trig.severity in ("warning", "alert") else "normal"
-                self.tts.speak(speech, priority=priority)
+                self.tts.speak(dispatch_speech, priority=priority)
         self.bus.publish(
             "vision.rule_triggered",
             {
@@ -796,7 +820,12 @@ class VisionPipeline:
                 "degraded": degraded,
             },
         )
-        if trig.scene_id:
+        skip_scene = (
+            trig.rule_id == "welcome_home"
+            and isinstance(trig.meta, dict)
+            and trig.meta.get("turn_on_light") is False
+        )
+        if trig.scene_id and not skip_scene:
             if self.store.snapshot().get("privacy_mode"):
                 logger.info(
                     "Vision rule %s scene %s skipped: privacy_mode active",
@@ -1006,9 +1035,32 @@ class VisionPipeline:
                             self.frame_ring.push(jpeg, tag=f"t{int(now * 1000)}", ts=now)
                 self._last_ring_push_ts = now
 
-            triggers = self.rules.evaluate(detections, now=time.monotonic())
+            now_mono = time.monotonic()
+            arming_mode = self._current_arming_mode()
+            schedule_cfg = (self.cfg.get("vision") or {}).get("schedule") or {}
+            quiet_now = is_quiet_now(schedule_cfg)
+            triggers = self.rules.evaluate(
+                detections,
+                now=now_mono,
+                arming_mode=arming_mode,
+                is_quiet_hours=quiet_now,
+            )
             for trig in triggers:
                 self._handle_trigger(trig)
+
+            rule_st = self.rules.status_snapshot(
+                now=now_mono,
+                arming_mode=self._current_arming_mode(),
+                is_quiet_hours=quiet_now,
+            )
+            self.store.update_vision(
+                arming_mode=self._current_arming_mode(),
+                away_pending=rule_st["away_pending"],
+                no_person_elapsed_s=rule_st["no_person_elapsed_s"],
+                auto_leave_remaining_s=rule_st["auto_leave_remaining_s"],
+                auto_leave_paused_reason=rule_st["auto_leave_paused_reason"],
+                post_leave_guard_remaining_s=rule_st["post_leave_guard_remaining_s"],
+            )
 
             throttled = bool(snap["health"].get("throttled", False))
             target_fps = 1 if throttled else (self.active_fps if (person_present or pet_present) else self.idle_fps)
@@ -1019,9 +1071,23 @@ class VisionPipeline:
         snap = self.store.snapshot()
         vis = snap.get("vision_status", {})
         arming = self._current_arming_mode()
+        schedule_cfg = (self.cfg.get("vision") or {}).get("schedule") or {}
+        rule_st = self.rules.status_snapshot(
+            now=time.monotonic(),
+            arming_mode=arming,
+            is_quiet_hours=is_quiet_now(schedule_cfg),
+        )
         return {
             "privacy_mode": bool(snap.get("privacy_mode", False)),
             "arming_mode": arming,
+            "away_pending": rule_st["away_pending"],
+            "no_person_elapsed_s": rule_st["no_person_elapsed_s"],
+            "auto_leave_remaining_s": rule_st["auto_leave_remaining_s"],
+            "auto_leave_enabled": rule_st["auto_leave_enabled"],
+            "auto_leave_threshold_s": rule_st["auto_leave_threshold_s"],
+            "auto_leave_paused_reason": rule_st["auto_leave_paused_reason"],
+            "post_leave_guard_remaining_s": rule_st["post_leave_guard_remaining_s"],
+            "mode_changed_at": float(vis.get("mode_changed_at", 0.0) or 0.0),
             "active": bool(vis.get("active", False)),
             "mode": str(vis.get("mode", "init")),
             "fps": float(vis.get("fps", 0.0) or 0.0),

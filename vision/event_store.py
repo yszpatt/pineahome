@@ -26,6 +26,13 @@ CREATE TABLE IF NOT EXISTS vision_events (
 )
 """
 _INDEX_SQL = "CREATE INDEX IF NOT EXISTS idx_vision_events_ts ON vision_events(ts DESC)"
+_STATE_SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS runtime_state (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL,
+    updated_at REAL NOT NULL
+)
+"""
 
 
 class VisionEventStore:
@@ -61,6 +68,7 @@ class VisionEventStore:
                     pass
                 conn.execute(_SCHEMA_SQL)
                 conn.execute(_INDEX_SQL)
+                conn.execute(_STATE_SCHEMA_SQL)
                 conn.commit()
                 self._conn = conn
                 return conn
@@ -232,6 +240,47 @@ class VisionEventStore:
                 line += f": {summary}"
             lines.append(line)
         return lines
+
+    def set_runtime_state(
+        self,
+        key: str,
+        value: Any,
+        *,
+        updated_at: float | None = None,
+    ) -> None:
+        """Persist a low-frequency JSON runtime state entry in the existing SQLite DB."""
+        ts = time.time() if updated_at is None else float(updated_at)
+        encoded = json.dumps(value, ensure_ascii=False, default=str)
+        with self._lock:
+            conn = self._ensure_conn()
+            conn.execute(
+                """
+                INSERT INTO runtime_state (key, value, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at
+                """,
+                (str(key), encoded, ts),
+            )
+            conn.commit()
+
+    def get_runtime_state(self, key: str) -> dict[str, Any] | None:
+        """Read a persisted runtime state entry without creating a DB file if absent."""
+        with self._lock:
+            if not self._is_memory and self._conn is None and not Path(self.db_path).expanduser().exists():
+                return None
+            conn = self._ensure_conn()
+            row = conn.execute(
+                "SELECT value, updated_at FROM runtime_state WHERE key = ?",
+                (str(key),),
+            ).fetchone()
+            if row is None:
+                return None
+            raw_val = row["value"]
+            try:
+                parsed = json.loads(raw_val)
+            except (TypeError, ValueError):
+                parsed = raw_val
+            return {"value": parsed, "updated_at": float(row["updated_at"] or 0.0)}
 
     def prune(self, now: float | None = None) -> int:
         now_ts = time.time() if now is None else float(now)

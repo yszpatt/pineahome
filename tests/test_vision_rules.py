@@ -406,5 +406,173 @@ class VisionRulesAndVLMTests(unittest.TestCase):
         self.assertEqual(vlm.calls_today(), 2)
 
 
+class AutoLeaveHysteresisTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.cfg = load_config(APP_DIR, picoclaw_dir=None, modelbest_dir=None, include_local=False)
+        self.person = [Detection("person", 0.9, (0.1, 0.2, 0.3, 0.9))]
+        self.cat = [Detection("cat", 0.85, (0.35, 0.55, 0.55, 0.78))]
+
+    def _confirm_person(self, engine: SpatialRuleEngine, start_t: float, *, arming_mode: str = "home", duration: float = 2.0):
+        trigs = []
+        t = start_t
+        while t <= start_t + duration + 1e-6:
+            trigs.extend(engine.evaluate(self.person, now=t, arming_mode=arming_mode))
+            t += 0.5
+        return trigs
+
+    def test_short_absence_away_pending_then_return_does_not_turn_on_light(self) -> None:
+        engine = SpatialRuleEngine(self.cfg)
+        self.assertEqual(engine.evaluate([], now=0.0, arming_mode="home"), [])
+        self.assertEqual(engine.evaluate([], now=180.0, arming_mode="home"), [])
+        st = engine.status_snapshot(now=180.0, arming_mode="home")
+        self.assertTrue(st["away_pending"])
+        self.assertAlmostEqual(st["no_person_elapsed_s"], 180.0, places=1)
+        self.assertAlmostEqual(st["auto_leave_remaining_s"], 120.0, places=1)
+
+        trigs = self._confirm_person(engine, 185.0, arming_mode="home", duration=2.0)
+        wh = [t for t in trigs if t.rule_id == "welcome_home"]
+        self.assertEqual(len(wh), 1)
+        self.assertIsNone(wh[0].scene_id)
+        self.assertEqual(wh[0].meta.get("from_away"), False)
+        self.assertEqual(wh[0].meta.get("turn_on_light"), False)
+        self.assertFalse(engine.status_snapshot(now=187.5, arming_mode="home")["away_pending"])
+
+    def test_auto_leave_warns_at_240s_and_triggers_at_300s_and_can_disable_warning(self) -> None:
+        engine = SpatialRuleEngine(self.cfg)
+        self.assertEqual(engine.evaluate([], now=0.0, arming_mode="home"), [])
+        self.assertEqual(engine.evaluate([], now=239.0, arming_mode="home"), [])
+        warn_trigs = engine.evaluate([], now=240.0, arming_mode="home")
+        self.assertEqual([t.rule_id for t in warn_trigs], ["auto_leave_warning"])
+        self.assertIsNone(warn_trigs[0].scene_id)
+        self.assertEqual(warn_trigs[0].speech, "")
+        self.assertEqual(warn_trigs[0].meta["remaining_s"], 60)
+        # Warning fires only once per absence cycle.
+        self.assertEqual(engine.evaluate([], now=260.0, arming_mode="home"), [])
+
+        leave_trigs = engine.evaluate([], now=300.0, arming_mode="home")
+        self.assertEqual([t.rule_id for t in leave_trigs], ["auto_leave"])
+        self.assertEqual(leave_trigs[0].scene_id, "scene.leave_home")
+        self.assertEqual(leave_trigs[0].speech, "")
+
+        # pre_off_warn_s=0 suppresses warning completely.
+        silent_cfg = deep_merge(self.cfg, {"vision": {"rules": {"auto_leave": {"pre_off_warn_s": 0}}}})
+        eng2 = SpatialRuleEngine(silent_cfg)
+        self.assertEqual(eng2.evaluate([], now=0.0, arming_mode="home"), [])
+        self.assertEqual(eng2.evaluate([], now=240.0, arming_mode="home"), [])
+        trigs2 = eng2.evaluate([], now=300.0, arming_mode="home")
+        self.assertEqual([t.rule_id for t in trigs2], ["auto_leave"])
+
+    def test_ignore_pets_single_false_person_frame_and_dropout_grace(self) -> None:
+        engine = SpatialRuleEngine(self.cfg)
+        cat_floor = [Detection("cat", 0.85, (0.02, 0.02, 0.12, 0.12))]
+        self.assertEqual(engine.evaluate([], now=0.0, arming_mode="home"), [])
+        # Pet alone must not reset _no_person_since when ignore_pets=True.
+        self.assertEqual(engine.evaluate(cat_floor, now=100.0, arming_mode="home"), [])
+        self.assertEqual(engine.evaluate(cat_floor, now=200.0, arming_mode="home"), [])
+        # Single false person frame (< person_confirm_s=2.0) must not reset timer.
+        self.assertEqual(engine.evaluate(self.person, now=220.0, arming_mode="home"), [])
+        self.assertEqual(engine.evaluate([], now=221.0, arming_mode="home"), [])
+        trigs = engine.evaluate(cat_floor, now=300.0, arming_mode="home")
+        self.assertEqual([t.rule_id for t in trigs], ["auto_leave"])
+
+        # Brief dropout <= 0.6s inside person_confirm_s keeps confirmation alive.
+        eng2 = SpatialRuleEngine(self.cfg)
+        eng2.on_arming_mode_changed("away", now=0.0, source="manual")
+        self.assertEqual(eng2.evaluate(self.person, now=25.0, arming_mode="away"), [])
+        self.assertEqual(eng2.evaluate([], now=25.4, arming_mode="away"), [])  # gap 0.4 <= 0.6
+        self.assertEqual(eng2.evaluate(self.person, now=25.6, arming_mode="away"), [])  # gap 0.6 <= 0.6
+        wh = eng2.evaluate(self.person, now=27.0, arming_mode="away")
+        self.assertEqual([t.rule_id for t in wh], ["welcome_home"])
+        self.assertTrue(wh[0].meta["turn_on_light"])
+
+    def test_post_leave_guard_blocks_bounce_then_return_bypasses_old_cooldown(self) -> None:
+        engine = SpatialRuleEngine(self.cfg)
+        # Seed a recent welcome_home timestamp so old 300s cooldown is still active.
+        engine.mark_triggered("welcome_home", now=250.0)
+        self.assertEqual(engine.evaluate([], now=0.0, arming_mode="home"), [])
+        leave = engine.evaluate([], now=300.0, arming_mode="home")
+        self.assertEqual([t.rule_id for t in leave], ["auto_leave"])
+
+        # During post_leave_guard_s (20s), sustained pseudo-person frames are ignored.
+        self.assertEqual(self._confirm_person(engine, 301.0, arming_mode="away", duration=15.0), [])
+        st_guard = engine.status_snapshot(now=315.0, arming_mode="away")
+        self.assertGreater(st_guard["post_leave_guard_remaining_s"], 0.0)
+
+        # After 20s guard (t=320), single frame does not fire yet, 2s sustained confirm fires immediately
+        # even though 322 - 250 = 72s < welcome_home.cooldown_s (300s).
+        self.assertEqual(engine.evaluate(self.person, now=320.0, arming_mode="away"), [])
+        self.assertEqual(engine.evaluate(self.person, now=321.5, arming_mode="away"), [])
+        ret = engine.evaluate(self.person, now=322.0, arming_mode="away")
+        self.assertEqual([t.rule_id for t in ret], ["welcome_home"])
+        self.assertEqual(ret[0].scene_id, "scene.home_welcome")
+        self.assertTrue(ret[0].meta["from_away"])
+        self.assertTrue(ret[0].meta["turn_on_light"])
+
+    def test_welcome_rearmed_in_home_never_turns_on_light(self) -> None:
+        engine = SpatialRuleEngine(self.cfg)
+        engine.evaluate([], now=0.0, arming_mode="home")
+        engine.evaluate(self.cat, now=1.0, arming_mode="home")
+        pet_trigs = engine.evaluate(self.cat, now=3.0, arming_mode="home")
+        self.assertEqual([t.rule_id for t in pet_trigs], ["pet_on_sofa"])
+        self.assertTrue(engine._welcome_rearmed)
+
+        # Default only_turn_on_from_away=True: no light turn-on even after 180s + rearm.
+        engine.evaluate([], now=4.0, arming_mode="home")
+        engine.evaluate([], now=190.0, arming_mode="home")
+        wh_trigs = self._confirm_person(engine, 195.0, arming_mode="home", duration=2.0)
+        wh = [t for t in wh_trigs if t.rule_id == "welcome_home"]
+        self.assertEqual(len(wh), 1)
+        self.assertIsNone(wh[0].scene_id)
+        self.assertFalse(wh[0].meta["turn_on_light"])
+
+        # Even if only_turn_on_from_away=False, _welcome_rearmed cannot bypass cooldown.
+        cfg_allow = deep_merge(
+            self.cfg, {"vision": {"rules": {"welcome_home": {"only_turn_on_from_away": False}}}}
+        )
+        eng2 = SpatialRuleEngine(cfg_allow)
+        eng2.mark_triggered("welcome_home", now=100.0)
+        eng2._welcome_rearmed = True
+        eng2.evaluate([], now=110.0, arming_mode="home")
+        eng2.evaluate([], now=295.0, arming_mode="home")
+        blocked = self._confirm_person(eng2, 296.0, arming_mode="home", duration=2.0)
+        self.assertEqual([t for t in blocked if t.rule_id == "welcome_home"], [])
+
+    def test_night_and_quiet_hours_pause_auto_leave(self) -> None:
+        engine = SpatialRuleEngine(self.cfg)
+        self.assertEqual(engine.evaluate([], now=0.0, arming_mode="night"), [])
+        self.assertEqual(engine.evaluate([], now=500.0, arming_mode="night"), [])
+        self.assertEqual(engine.status_snapshot(now=500.0, arming_mode="night")["auto_leave_paused_reason"], "night")
+
+        self.assertEqual(engine.evaluate([], now=0.0, arming_mode="home", is_quiet_hours=True), [])
+        self.assertEqual(engine.evaluate([], now=500.0, arming_mode="home", is_quiet_hours=True), [])
+        self.assertEqual(
+            engine.status_snapshot(now=500.0, arming_mode="home", is_quiet_hours=True)["auto_leave_paused_reason"],
+            "quiet_hours",
+        )
+
+    def test_record_activity_and_manual_away_guard(self) -> None:
+        engine = SpatialRuleEngine(self.cfg)
+        self.assertEqual(engine.evaluate([], now=0.0, arming_mode="home"), [])
+        self.assertEqual([t.rule_id for t in engine.evaluate([], now=245.0, arming_mode="home")], ["auto_leave_warning"])
+        self.assertTrue(engine._away_pending)
+        self.assertTrue(engine._pre_off_warned)
+
+        engine.record_activity(now=250.0)
+        self.assertFalse(engine._away_pending)
+        self.assertFalse(engine._pre_off_warned)
+        # Timer restarted at t=250 so t=300 is only 50s elapsed.
+        self.assertEqual(engine.evaluate([], now=300.0, arming_mode="home"), [])
+        st = engine.status_snapshot(now=300.0, arming_mode="home")
+        self.assertAlmostEqual(st["no_person_elapsed_s"], 50.0, places=1)
+        self.assertAlmostEqual(st["auto_leave_remaining_s"], 250.0, places=1)
+
+        # Manual switch to away immediately enforces post_leave_guard_s.
+        engine.on_arming_mode_changed("away", now=400.0, source="manual")
+        self.assertEqual(self._confirm_person(engine, 405.0, arming_mode="away", duration=10.0), [])
+        self.assertEqual(engine.evaluate(self.person, now=420.0, arming_mode="away"), [])
+        ret = engine.evaluate(self.person, now=422.0, arming_mode="away")
+        self.assertEqual([t.rule_id for t in ret], ["welcome_home"])
+
+
 if __name__ == "__main__":
     unittest.main()

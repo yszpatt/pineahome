@@ -133,9 +133,23 @@ vision:
       name: "迎宾联动"
       absence_threshold_s: 180
       cooldown_s: 300
+      only_turn_on_from_away: true
       require_vlm: false
       scene_id: "scene.home_welcome"
       speech: "欢迎回家，已为您联动开启客厅照明与舒适环境"
+    auto_leave:
+      enabled: true
+      name: "自动离家"
+      threshold_s: 300             # 测试默认 5 分钟，稳定后建议在 Web 后台改为 1800s (30 分钟)
+      person_confirm_s: 2.0        # 双向防抖确认时长：确认有人重置计时、AWAY→HOME 开灯均需持续确认
+      post_leave_guard_s: 20.0     # 进入 away / 关灯后的曝光跳变静默期
+      cooldown_s: 600.0            # 自动离家冷却时长
+      pre_off_warn_s: 60.0         # 关灯前提醒提前量，设 0 关闭
+      ignore_pets: true            # 仅跟踪 person，忽略宠物
+      pause_in_night: true         # night 模式下暂停自动离家
+      pause_in_quiet_hours: true   # 静音时段内暂停自动离家
+      scene_id: "scene.leave_home"
+      speech: ""                   # 默认空，空房不播报，仅用屏幕/时间线记录
     pet_on_sofa:
       enabled: true
       name: "宠物劝阻"
@@ -150,6 +164,7 @@ vision:
       name: "离家巡检"
       cooldown_s: 120
       check_entities:
+        - "light.philips_cn_53515531_bulb_s_2_light"
         - "light.living_room_main"
         - "light.entryway_light"
         - "binary_sensor.living_room_window"
