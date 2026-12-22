@@ -1,6 +1,7 @@
 """Layered configuration loader and validator for PineaHome."""
 from copy import deepcopy
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -119,6 +120,25 @@ PHASE1_DEFAULTS: dict[str, Any] = {
             "retention_days": 7,
             "save_snapshots": False,
         },
+        "rules": {
+            "welcome_home": {
+                "only_turn_on_from_away": True,
+            },
+            "auto_leave": {
+                "enabled": True,
+                "name": "自动离家",
+                "threshold_s": 300,
+                "person_confirm_s": 2.0,
+                "post_leave_guard_s": 20.0,
+                "cooldown_s": 600.0,
+                "pre_off_warn_s": 60.0,
+                "ignore_pets": True,
+                "pause_in_night": True,
+                "pause_in_quiet_hours": True,
+                "scene_id": "scene.leave_home",
+                "speech": "",
+            },
+        },
     },
     "alerts": {
         "ha_notify_min_severity": "warning",
@@ -147,6 +167,38 @@ def _coerce_float(val: Any, default: float) -> float:
         return float(val)
     except (TypeError, ValueError):
         return default
+
+
+def _try_coerce_float(val: Any) -> Any:
+    if isinstance(val, bool) or val is None:
+        return val
+    try:
+        num = float(val)
+    except (TypeError, ValueError):
+        return val
+    return num if math.isfinite(num) else val
+
+
+def _require_finite_number(
+    val: Any,
+    field: str,
+    *,
+    min_val: float | None = None,
+    max_val: float | None = None,
+) -> float:
+    if isinstance(val, bool) or val is None:
+        raise ValueError(f"{field} must be a finite number")
+    try:
+        num = float(val)
+    except (TypeError, ValueError):
+        raise ValueError(f"{field} must be a finite number")
+    if not math.isfinite(num):
+        raise ValueError(f"{field} must be a finite number")
+    if min_val is not None and num < min_val:
+        raise ValueError(f"{field} must be >= {min_val}")
+    if max_val is not None and num > max_val:
+        raise ValueError(f"{field} must be <= {max_val}")
+    return num
 
 
 def _coerce_int(val: Any, default: int) -> int:
@@ -399,6 +451,69 @@ def _normalize_phase1_fields(cfg: dict[str, Any]) -> dict[str, Any]:
         # Privacy redline: never allow camera frames to be persisted to disk.
         storage["save_snapshots"] = False
 
+        rules = vis_cfg.get("rules")
+        if isinstance(rules, dict):
+            wh = rules.get("welcome_home")
+            if isinstance(wh, dict):
+                wh["enabled"] = _coerce_bool(wh.get("enabled", True), True)
+                wh["only_turn_on_from_away"] = _coerce_bool(
+                    wh.get("only_turn_on_from_away", True), True
+                )
+                wh["require_vlm"] = _coerce_bool(wh.get("require_vlm", False), False)
+                if "absence_threshold_s" in wh:
+                    wh["absence_threshold_s"] = _try_coerce_float(wh["absence_threshold_s"])
+                if "cooldown_s" in wh:
+                    wh["cooldown_s"] = _try_coerce_float(wh["cooldown_s"])
+                if "scene_id" in wh:
+                    wh["scene_id"] = str(wh.get("scene_id") or "").strip()
+                if "speech" in wh:
+                    wh["speech"] = str(wh.get("speech") or "")
+
+            al = rules.get("auto_leave")
+            if isinstance(al, dict):
+                al["enabled"] = _coerce_bool(al.get("enabled", True), True)
+                al["ignore_pets"] = _coerce_bool(al.get("ignore_pets", True), True)
+                al["pause_in_night"] = _coerce_bool(al.get("pause_in_night", True), True)
+                al["pause_in_quiet_hours"] = _coerce_bool(
+                    al.get("pause_in_quiet_hours", True), True
+                )
+                for fkey in (
+                    "threshold_s",
+                    "person_confirm_s",
+                    "post_leave_guard_s",
+                    "cooldown_s",
+                    "pre_off_warn_s",
+                ):
+                    if fkey in al:
+                        al[fkey] = _try_coerce_float(al[fkey])
+                if "name" in al:
+                    al["name"] = str(al.get("name") or "").strip()
+                if "scene_id" in al:
+                    al["scene_id"] = str(al.get("scene_id") or "").strip()
+                if "speech" in al:
+                    al["speech"] = str(al.get("speech") or "")
+
+            pet = rules.get("pet_on_sofa")
+            if isinstance(pet, dict):
+                for fkey in ("dwell_s", "cooldown_s"):
+                    if fkey in pet:
+                        pet[fkey] = _try_coerce_float(pet[fkey])
+
+            la = rules.get("leave_audit")
+            if isinstance(la, dict) and "cooldown_s" in la:
+                la["cooldown_s"] = _try_coerce_float(la["cooldown_s"])
+
+            fall = rules.get("fall_guard")
+            if isinstance(fall, dict):
+                for fkey in (
+                    "dwell_s",
+                    "cooldown_s",
+                    "aspect_ratio_threshold",
+                    "min_bottom_y",
+                ):
+                    if fkey in fall:
+                        fall[fkey] = _try_coerce_float(fall[fkey])
+
     alerts_cfg = out.get("alerts")
     if not isinstance(alerts_cfg, dict):
         alerts_cfg = deepcopy(PHASE1_DEFAULTS["alerts"])
@@ -635,6 +750,111 @@ def validate_config(cfg: dict[str, Any]) -> list[str]:
                 raise ValueError("vision.storage.max_events must be >= 1")
             if int(storage_cfg.get("retention_days", 7)) < 0:
                 raise ValueError("vision.storage.retention_days must be >= 0")
+
+        rules_cfg = vision_cfg.get("rules")
+        if rules_cfg is not None and not isinstance(rules_cfg, dict):
+            raise ValueError("vision.rules must be a mapping")
+        if isinstance(rules_cfg, dict):
+            wh_enabled = False
+            wh_abs: float | None = None
+            wh_cfg = rules_cfg.get("welcome_home")
+            if isinstance(wh_cfg, dict):
+                wh_enabled = bool(wh_cfg.get("enabled", False))
+                wh_abs = _require_finite_number(
+                    wh_cfg.get("absence_threshold_s", 180.0),
+                    "vision.rules.welcome_home.absence_threshold_s",
+                    min_val=0.0,
+                    max_val=86400.0,
+                )
+                _require_finite_number(
+                    wh_cfg.get("cooldown_s", 300.0),
+                    "vision.rules.welcome_home.cooldown_s",
+                    min_val=0.0,
+                    max_val=86400.0,
+                )
+
+            al_cfg = rules_cfg.get("auto_leave")
+            if isinstance(al_cfg, dict):
+                al_enabled = bool(al_cfg.get("enabled", False))
+                al_thresh = _require_finite_number(
+                    al_cfg.get("threshold_s", 300.0),
+                    "vision.rules.auto_leave.threshold_s",
+                    min_val=30.0,
+                    max_val=86400.0,
+                )
+                _require_finite_number(
+                    al_cfg.get("person_confirm_s", 2.0),
+                    "vision.rules.auto_leave.person_confirm_s",
+                    min_val=0.0,
+                    max_val=60.0,
+                )
+                _require_finite_number(
+                    al_cfg.get("post_leave_guard_s", 20.0),
+                    "vision.rules.auto_leave.post_leave_guard_s",
+                    min_val=0.0,
+                    max_val=600.0,
+                )
+                _require_finite_number(
+                    al_cfg.get("cooldown_s", 600.0),
+                    "vision.rules.auto_leave.cooldown_s",
+                    min_val=0.0,
+                    max_val=86400.0,
+                )
+                al_warn = _require_finite_number(
+                    al_cfg.get("pre_off_warn_s", 60.0),
+                    "vision.rules.auto_leave.pre_off_warn_s",
+                    min_val=0.0,
+                    max_val=86400.0,
+                )
+                if al_warn > 0.0 and al_warn >= al_thresh:
+                    warnings.append(
+                        "vision.rules.auto_leave.pre_off_warn_s is >= threshold_s; "
+                        "pre-off warning will be suppressed at runtime"
+                    )
+                if al_enabled and wh_enabled and wh_abs is not None and al_thresh <= wh_abs:
+                    raise ValueError(
+                        "vision.rules.auto_leave.threshold_s must be greater than "
+                        "vision.rules.welcome_home.absence_threshold_s when both rules are enabled"
+                    )
+
+            pet_cfg = rules_cfg.get("pet_on_sofa")
+            if isinstance(pet_cfg, dict):
+                _require_finite_number(
+                    pet_cfg.get("dwell_s", 1.5),
+                    "vision.rules.pet_on_sofa.dwell_s",
+                    min_val=0.0,
+                    max_val=600.0,
+                )
+                _require_finite_number(
+                    pet_cfg.get("cooldown_s", 45.0),
+                    "vision.rules.pet_on_sofa.cooldown_s",
+                    min_val=0.0,
+                    max_val=86400.0,
+                )
+
+            la_cfg = rules_cfg.get("leave_audit")
+            if isinstance(la_cfg, dict):
+                _require_finite_number(
+                    la_cfg.get("cooldown_s", 120.0),
+                    "vision.rules.leave_audit.cooldown_s",
+                    min_val=0.0,
+                    max_val=86400.0,
+                )
+
+            fall_cfg = rules_cfg.get("fall_guard")
+            if isinstance(fall_cfg, dict):
+                _require_finite_number(
+                    fall_cfg.get("dwell_s", 2.5),
+                    "vision.rules.fall_guard.dwell_s",
+                    min_val=0.0,
+                    max_val=600.0,
+                )
+                _require_finite_number(
+                    fall_cfg.get("cooldown_s", 120.0),
+                    "vision.rules.fall_guard.cooldown_s",
+                    min_val=0.0,
+                    max_val=86400.0,
+                )
 
     ai_cfg = cfg.get("ai", {})
     if ai_cfg:

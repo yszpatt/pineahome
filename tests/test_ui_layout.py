@@ -1,6 +1,7 @@
 """Tests for Warm Nordic Ceramic UI rendering, HitMap bounds, and assets."""
 from pathlib import Path
 import sys
+import tempfile
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -295,38 +296,55 @@ class UILayoutTests(unittest.TestCase):
         self.assertIsNone(hm_s.hit_test((450, 118)))
 
     def test_vision_rule_toggle_render_sync_and_arming_badge(self) -> None:
-        ctrl = PineaHomeController(self.cfg)
-        ctrl.store.set_active_tab(2)
-        ctrl.store.set_privacy_mode(False)
-        canvas = MockCanvas()
-        hm = HitMap()
+        with tempfile.TemporaryDirectory() as tmp:
+            ctrl = PineaHomeController(self.cfg, base_dir=Path(tmp))
+            self.addCleanup(ctrl.close)
+            ctrl.store.set_active_tab(2)
+            ctrl.store.set_privacy_mode(False)
+            canvas = MockCanvas()
+            hm = HitMap()
 
-        def rendered_texts() -> list[str]:
-            canvas.ops.clear()
-            hm.clear()
-            render_app_frame(canvas, ctrl.store.snapshot(), ctrl.cfg, hm, assets=self.assets)
-            return [op[3] for op in canvas.ops if op[0] == "str"]
+            def rendered_texts() -> list[str]:
+                canvas.ops.clear()
+                hm.clear()
+                render_app_frame(canvas, ctrl.store.snapshot(), ctrl.cfg, hm, assets=self.assets)
+                return [op[3] for op in canvas.ops if op[0] == "str"]
 
-        texts = rendered_texts()
-        self.assertTrue(any("3/4 启用" in t for t in texts))
-        self.assertTrue(any("home" in t for t in texts))
+            texts = rendered_texts()
+            self.assertTrue(any("4/5 启用" in t for t in texts))
+            self.assertTrue(any("home" in t for t in texts))
+            self.assertTrue(any("跌倒守护" in t for t in texts))
+            rule_targets = [t for t in hm.targets if t.action == "toggle_rule"]
+            self.assertEqual(len(rule_targets), 5)
+            self.assertIn("fall_guard", {t.payload for t in rule_targets})
+            self._assert_hitmap_in_bounds(hm)
+            # All 5 rule hit rows must not overlap vertically.
+            sorted_rows = sorted(rule_targets, key=lambda t: t.rect[1])
+            for prev, nxt in zip(sorted_rows, sorted_rows[1:]):
+                self.assertLessEqual(prev.rect[1] + prev.rect[3], nxt.rect[1])
 
-        # Toggling a rule updates snapshot vision_status rules and re-renders synced state.
-        ctrl.handle_action("toggle_rule", "welcome_home")
-        self.assertFalse(ctrl.store.snapshot()["vision_status"]["rules"]["welcome_home"])
-        texts2 = rendered_texts()
-        self.assertTrue(any("2/4 启用" in t for t in texts2))
-        self.assertFalse(any("3/4 启用" in t for t in texts2))
+            # Toggling the 5th rule (fall_guard) works and updates rendered count to 5/5.
+            ctrl.handle_action("toggle_rule", "fall_guard")
+            self.assertTrue(ctrl.store.snapshot()["vision_status"]["rules"]["fall_guard"])
+            self.assertTrue(any("5/5 启用" in t for t in rendered_texts()))
+            ctrl.handle_action("toggle_rule", "fall_guard")
 
-        ctrl.handle_action("toggle_rule", "welcome_home")
-        texts3 = rendered_texts()
-        self.assertTrue(any("3/4 启用" in t for t in texts3))
+            # Toggling a rule updates snapshot vision_status rules and re-renders synced state.
+            ctrl.handle_action("toggle_rule", "welcome_home")
+            self.assertFalse(ctrl.store.snapshot()["vision_status"]["rules"]["welcome_home"])
+            texts2 = rendered_texts()
+            self.assertTrue(any("3/5 启用" in t for t in texts2))
+            self.assertFalse(any("4/5 启用" in t for t in texts2))
 
-        # Arming mode badge on the left card reflects runtime arming_mode.
-        ctrl.set_arming_mode("away")
-        texts4 = rendered_texts()
-        self.assertTrue(any("away" in t for t in texts4))
-        self.assertTrue(any("离家" in t for t in texts4))
+            ctrl.handle_action("toggle_rule", "welcome_home")
+            texts3 = rendered_texts()
+            self.assertTrue(any("4/5 启用" in t for t in texts3))
+
+            # Arming mode badge on the left card reflects runtime arming_mode.
+            ctrl.set_arming_mode("away")
+            texts4 = rendered_texts()
+            self.assertTrue(any("away" in t for t in texts4))
+            self.assertTrue(any("离家" in t for t in texts4))
 
 
 if __name__ == "__main__":

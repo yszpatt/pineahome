@@ -310,6 +310,44 @@ class VisionPipelineAsyncTests(unittest.TestCase):
         self.assertIsNotNone(next_task)
         self.assertEqual(next_task["prompt"], "p0")
 
+    def test_privacy_resume_resets_tracking_and_prevents_immediate_auto_leave(self) -> None:
+        from vision.rules import Detection
+
+        vlm = SlowFakeVLM(delay=0.01)
+        pipe, _store, _bus = self._make_pipeline(vlm)
+        pipe.rules._no_person_since = 0.0
+        pipe.rules._last_eval_ts = 0.0
+        pipe.rules._away_pending = True
+        pipe._on_privacy_mode_changed(True)
+        pipe._on_privacy_mode_changed(False)
+        self.assertIsNotNone(pipe._last_eval_mono)
+        self.assertFalse(pipe.rules._away_pending)
+        self.assertGreater(pipe.rules._no_person_since, 0.0)
+        self.assertEqual(
+            pipe.rules.evaluate([], now=pipe._last_eval_mono + 1.0, arming_mode="home"),
+            [],
+        )
+        self.assertEqual(
+            pipe.rules.evaluate(
+                [Detection("person", 0.9, (0.1, 0.2, 0.3, 0.9))],
+                now=pipe._last_eval_mono + 1.0,
+                arming_mode="home",
+            ),
+            [],
+        )
+
+    def test_compute_loop_sleep_s_compensates_frame_elapsed(self) -> None:
+        # idle_fps=2 (500ms budget) on AX630C (~490ms work) should yield 10ms, not add 500ms.
+        self.assertAlmostEqual(VisionPipeline._compute_loop_sleep_s(2, 0.49), 0.01, places=6)
+        # Overrun (>500ms) clamps to 10ms yield floor to avoid busy-spin.
+        self.assertAlmostEqual(VisionPipeline._compute_loop_sleep_s(2, 0.60), 0.01, places=6)
+        # Normal fast frame subtracts elapsed time from target interval.
+        self.assertAlmostEqual(VisionPipeline._compute_loop_sleep_s(2, 0.20), 0.30, places=6)
+        # Thermal throttle (1 FPS) compensates processing time as well.
+        self.assertAlmostEqual(VisionPipeline._compute_loop_sleep_s(1, 0.49), 0.51, places=6)
+        # Safe bounds for invalid/edge inputs.
+        self.assertAlmostEqual(VisionPipeline._compute_loop_sleep_s(0, -0.5), 1.0, places=6)
+
 
 if __name__ == "__main__":
     unittest.main()

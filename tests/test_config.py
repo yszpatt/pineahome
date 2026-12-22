@@ -296,6 +296,100 @@ class ConfigTests(unittest.TestCase):
             self.assertEqual(cfg["ai"]["model"], "MiniCPM-o-4.5")
             self.assertEqual(cfg["ai"]["api_key"], "omni-key")
 
+    def test_auto_leave_defaults_and_rule_threshold_validation(self) -> None:
+        cfg = load_config(APP_DIR, picoclaw_dir=None, modelbest_dir=None, include_local=False)
+        wh = cfg["vision"]["rules"]["welcome_home"]
+        al = cfg["vision"]["rules"]["auto_leave"]
+        la = cfg["vision"]["rules"]["leave_audit"]
+
+        self.assertTrue(wh["only_turn_on_from_away"])
+        self.assertEqual(wh["absence_threshold_s"], 180)
+        self.assertEqual(wh["cooldown_s"], 300)
+        self.assertTrue(al["enabled"])
+        self.assertEqual(al["threshold_s"], 300)
+        self.assertEqual(al["person_confirm_s"], 2.0)
+        self.assertEqual(al["post_leave_guard_s"], 20.0)
+        self.assertEqual(al["cooldown_s"], 600.0)
+        self.assertEqual(al["pre_off_warn_s"], 60.0)
+        self.assertTrue(al["ignore_pets"])
+        self.assertTrue(al["pause_in_night"])
+        self.assertTrue(al["pause_in_quiet_hours"])
+        self.assertEqual(al["scene_id"], "scene.leave_home")
+        self.assertEqual(al["speech"], "")
+        self.assertIn("light.philips_cn_53515531_bulb_s_2_light", la["check_entities"])
+
+        # Valid 180/300 default and tight test values 20/30 pass.
+        validate_config(cfg)
+        tight = deep_merge(
+            cfg,
+            {
+                "vision": {
+                    "rules": {
+                        "welcome_home": {"absence_threshold_s": 20},
+                        "auto_leave": {"threshold_s": 30, "pre_off_warn_s": 0},
+                    }
+                }
+            },
+        )
+        validate_config(tight)
+
+        # pre_off_warn_s >= threshold_s emits a warning instead of crashing.
+        warn_cfg = deep_merge(
+            cfg,
+            {"vision": {"rules": {"auto_leave": {"threshold_s": 300, "pre_off_warn_s": 300}}}},
+        )
+        warns = validate_config(warn_cfg)
+        self.assertTrue(any("pre_off_warn_s" in w for w in warns))
+
+        # Threshold overlap is permitted when one of the two rules is disabled.
+        one_off = deep_merge(
+            cfg,
+            {
+                "vision": {
+                    "rules": {
+                        "welcome_home": {"enabled": False, "absence_threshold_s": 300},
+                        "auto_leave": {"enabled": True, "threshold_s": 120},
+                    }
+                }
+            },
+        )
+        validate_config(one_off)
+
+        bad_cases = [
+            {"vision": {"rules": "not-a-mapping"}},
+            {"vision": {"rules": {"auto_leave": {"threshold_s": 29.9}}}},
+            {"vision": {"rules": {"auto_leave": {"threshold_s": 180}}}},
+            {"vision": {"rules": {"auto_leave": {"threshold_s": 100}}}},
+            {"vision": {"rules": {"welcome_home": {"absence_threshold_s": -1}}}},
+            {"vision": {"rules": {"welcome_home": {"cooldown_s": -5}}}},
+            {"vision": {"rules": {"auto_leave": {"person_confirm_s": -0.1}}}},
+            {"vision": {"rules": {"auto_leave": {"post_leave_guard_s": -1}}}},
+            {"vision": {"rules": {"auto_leave": {"cooldown_s": -1}}}},
+            {"vision": {"rules": {"auto_leave": {"pre_off_warn_s": -1}}}},
+            {"vision": {"rules": {"pet_on_sofa": {"dwell_s": -1}}}},
+            {"vision": {"rules": {"pet_on_sofa": {"cooldown_s": -1}}}},
+            {"vision": {"rules": {"leave_audit": {"cooldown_s": -1}}}},
+            {"vision": {"rules": {"fall_guard": {"dwell_s": -1}}}},
+            {"vision": {"rules": {"fall_guard": {"cooldown_s": -1}}}},
+            {"vision": {"rules": {"auto_leave": {"threshold_s": float("nan")}}}},
+            {"vision": {"rules": {"auto_leave": {"threshold_s": float("inf")}}}},
+            {"vision": {"rules": {"auto_leave": {"threshold_s": True}}}},
+            {"vision": {"rules": {"auto_leave": {"threshold_s": "abc"}}}},
+            {"vision": {"rules": {"welcome_home": {"absence_threshold_s": None}}}},
+            {"vision": {"rules": {"auto_leave": {"threshold_s": 1e9}}}},
+            {"vision": {"rules": {"auto_leave": {"post_leave_guard_s": 1e9}}}},
+            {"vision": {"rules": {"auto_leave": {"person_confirm_s": 1e9}}}},
+            {"vision": {"rules": {"auto_leave": {"cooldown_s": 1e9}}}},
+            {"vision": {"rules": {"auto_leave": {"pre_off_warn_s": 1e9}}}},
+            {"vision": {"rules": {"welcome_home": {"absence_threshold_s": 1e9}}}},
+            {"vision": {"rules": {"pet_on_sofa": {"dwell_s": 1e9}}}},
+            {"vision": {"rules": {"fall_guard": {"dwell_s": 1e9}}}},
+        ]
+        for patch_cfg in bad_cases:
+            with self.subTest(patch_cfg=patch_cfg):
+                with self.assertRaises(ValueError):
+                    validate_config(deep_merge(cfg, patch_cfg))
+
 
 if __name__ == "__main__":
     unittest.main()

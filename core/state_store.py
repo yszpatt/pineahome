@@ -64,6 +64,12 @@ class StateStore:
                 (cfg.get("vision", {}).get("monitor", {}) or {}).get("arming_mode", "home")
                 or "home"
             ).strip().lower(),
+            "away_pending": False,
+            "no_person_elapsed_s": 0.0,
+            "auto_leave_remaining_s": None,
+            "auto_leave_paused_reason": "",
+            "post_leave_guard_remaining_s": 0.0,
+            "mode_changed_at": 0.0,
             "detections": [],
             "last_summary": "等待客厅画面检测...",
             "last_vlm_summary": "",
@@ -116,6 +122,12 @@ class StateStore:
         return False
 
     # ---------------- HA state ----------------
+    @property
+    def arming_mode(self) -> str:
+        with self._lock:
+            mode = str(self.vision_status.get("arming_mode", "home") or "home").strip().lower()
+            return mode if mode in ("home", "away", "night") else "home"
+
     def set_ha_connection(self, connected: bool, mode: str, error: str = "") -> None:
         with self._lock:
             self.ha_connected = connected
@@ -210,7 +222,12 @@ class StateStore:
         out.sort(key=lambda item: item["entity_id"])
         return out
 
-    def sync_config_state(self, cfg: dict[str, Any]) -> None:
+    def sync_config_state(
+        self,
+        cfg: dict[str, Any],
+        *,
+        preserve_runtime_arming: bool = True,
+    ) -> None:
         """Synchronize store configuration-derived fields after hot reload."""
         dev_cfg = cfg.get("device", {})
         vision_rules = cfg.get("vision", {}).get("rules", {})
@@ -225,10 +242,12 @@ class StateStore:
                 rid: bool(rcfg.get("enabled", False))
                 for rid, rcfg in vision_rules.items()
             }
-            monitor_cfg = cfg.get("vision", {}).get("monitor", {})
-            arming = str((monitor_cfg or {}).get("arming_mode", "home") or "home").strip().lower()
-            if arming in ("home", "away", "night"):
-                self.vision_status["arming_mode"] = arming
+            cur_arming = str(self.vision_status.get("arming_mode") or "").strip().lower()
+            if not (preserve_runtime_arming and cur_arming in ("home", "away", "night")):
+                monitor_cfg = cfg.get("vision", {}).get("monitor", {})
+                arming = str((monitor_cfg or {}).get("arming_mode", "home") or "home").strip().lower()
+                if arming in ("home", "away", "night"):
+                    self.vision_status["arming_mode"] = arming
             scene_ids = {
                 str(s.get("id")).strip()
                 for s in (cfg.get("scenes") or [])

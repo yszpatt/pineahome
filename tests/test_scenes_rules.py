@@ -257,8 +257,13 @@ class ScenesRulesTests(unittest.TestCase):
                 degraded=False,
             )
 
-        self.assertEqual(sess.post.call_count, 1)
-        self.assertEqual(sess.post.call_args[0][0], "http://192.168.9.28:8123/api/services/light/turn_off")
+        light_calls = [
+            c for c in sess.post.call_args_list
+            if "/api/services/light/" in str(c.args[0])
+        ]
+        self.assertEqual(len(light_calls), 1)
+        self.assertEqual(light_calls[0].args[0], "http://192.168.9.28:8123/api/services/light/turn_off")
+        self.assertEqual(light_calls[0].kwargs["json"]["entity_id"], SOFA_LIGHT_ID)
         self.assertEqual(ctrl.store.snapshot()["vision_status"]["arming_mode"], "away")
         self.assertEqual(ctrl.store.snapshot()["active_scene"], "scene.leave_home")
         self.assertTrue(any("source=vision:leave_debug" in ln for ln in log_cap2.output))
@@ -375,6 +380,7 @@ class ScenesRulesTests(unittest.TestCase):
 
     def test_disabled_action_switches_mode_without_calling_ha(self) -> None:
         cfg = deep_merge(self.cfg, {})
+        cfg["vision"]["rules"]["leave_audit"]["enabled"] = False
         for sc in cfg["scenes"]:
             if sc["id"] == "scene.leave_home":
                 sc["actions"][0]["enabled"] = False
@@ -492,19 +498,28 @@ class ScenesRulesTests(unittest.TestCase):
                     "rules": {
                         "leave_audit": {
                             "enabled": True,
-                            "check_entities": [SOFA_LIGHT_ID],
+                            "check_entities": [SOFA_LIGHT_ID, "light.living_room_main"],
                         }
                     }
                 }
             },
         )
-        ctrl, _sess = self._make_controller(cfg=cfg, entities=self._default_entities("on"))
+        entities = self._default_entities("on") + [
+            {
+                "entity_id": "light.living_room_main",
+                "state": "on",
+                "attributes": {"friendly_name": "客厅主灯"},
+            },
+        ]
+        ctrl, _sess = self._make_controller(cfg=cfg, entities=entities)
         res = ctrl.trigger_scene("scene.leave_home", source="touch")
         self.assertTrue(res["ok"])
         toast = ctrl.store.snapshot()["active_toast"]
         self.assertIsNotNone(toast)
         self.assertEqual(toast["severity"], "warning")
         self.assertIn("离家防呆提醒", toast["title"])
+        self.assertIn("客厅主灯", toast["message"])
+        self.assertNotIn("沙发", toast["message"])
 
     def test_voice_scene_entry_pushes_toast_and_returns_warnings(self) -> None:
         ctrl, sess = self._make_controller(entities=self._default_entities("unavailable"))
@@ -525,8 +540,13 @@ class ScenesRulesTests(unittest.TestCase):
         res_ok = ctrl.agent.handle_text("离家")
         self.assertTrue(res_ok.handled)
         self.assertEqual(res_ok.reply, "已为您切换到离家模式")
-        self.assertEqual(sess.post.call_count, 1)
-        self.assertEqual(sess.post.call_args[0][0], "http://192.168.9.28:8123/api/services/light/turn_off")
+        light_calls = [
+            c for c in sess.post.call_args_list
+            if "/api/services/light/" in str(c.args[0])
+        ]
+        self.assertEqual(len(light_calls), 1)
+        self.assertEqual(light_calls[0].args[0], "http://192.168.9.28:8123/api/services/light/turn_off")
+        self.assertEqual(light_calls[0].kwargs["json"]["entity_id"], SOFA_LIGHT_ID)
         toast_ok = ctrl.store.snapshot()["active_toast"]
         self.assertIsNotNone(toast_ok)
         self.assertEqual(toast_ok["severity"], "info")
@@ -557,7 +577,8 @@ class ScenesRulesTests(unittest.TestCase):
         self.assertTrue(any("关沙发灯(离线)" in t for t in texts))
 
     def test_ha_http_500_and_exception_degrade_to_warning(self) -> None:
-        ctrl, sess = self._make_controller(entities=self._default_entities("on"))
+        cfg = deep_merge(self.cfg, {"vision": {"rules": {"leave_audit": {"enabled": False}}}})
+        ctrl, sess = self._make_controller(cfg=cfg, entities=self._default_entities("on"))
         bad_resp = MagicMock()
         bad_resp.status_code = 500
         bad_resp.text = "error"
@@ -781,6 +802,204 @@ class ScenesRulesTests(unittest.TestCase):
             any("/api/services/light/" in str(call.args[0]) for call in sess2.post.call_args_list)
         )
         self.assertEqual(ctrl2.store.snapshot()["active_scene"], "scene.leave_home")
+
+    def test_auto_leave_turns_off_light_in_quiet_hours_and_skips_empty_room_tts(self) -> None:
+        cfg = deep_merge(
+            self.cfg,
+            {
+                "vision": {
+                    "rules": {
+                        "leave_audit": {
+                            "enabled": True,
+                            "check_entities": [SOFA_LIGHT_ID, "light.living_room_main"],
+                        }
+                    }
+                }
+            },
+        )
+        entities = self._default_entities("on") + [
+            {
+                "entity_id": "light.living_room_main",
+                "state": "on",
+                "attributes": {"friendly_name": "客厅主灯"},
+            },
+        ]
+        ctrl, sess = self._make_controller(cfg=cfg, entities=entities)
+        tts_spy = MagicMock(return_value={"ok": True})
+        ctrl.dispatcher.tts = tts_spy
+
+        auto_trig = RuleTrigger(
+            rule_id="auto_leave",
+            title="自动离家模式",
+            reason="客厅连续 300 秒未检测到人员，自动切换离家模式",
+            severity="info",
+            require_vlm=False,
+            vlm_prompt="",
+            speech="",
+            scene_id="scene.leave_home",
+        )
+        with patch("ha.tools.is_quiet_now", return_value=True):
+            ctrl.vision._finalize_trigger(
+                auto_trig,
+                auto_trig.reason,
+                auto_trig.speech,
+                vlm_used=False,
+                vlm_confirmed=False,
+                degraded=False,
+            )
+
+        light_calls = [
+            c for c in sess.post.call_args_list
+            if "/api/services/light/" in str(c.args[0])
+        ]
+        self.assertEqual(len(light_calls), 1)
+        self.assertEqual(light_calls[0].args[0], "http://192.168.9.28:8123/api/services/light/turn_off")
+        self.assertEqual(light_calls[0].kwargs["json"]["entity_id"], SOFA_LIGHT_ID)
+        self.assertEqual(ctrl.store.arming_mode, "away")
+        tts_spy.speak.assert_not_called()
+        events = ctrl.event_store.list_events(limit=10)
+        rule_ids = {e["rule_id"] for e in events}
+        self.assertIn("auto_leave", rule_ids)
+        self.assertIn("leave_audit", rule_ids)
+
+    def test_auto_leave_warning_and_non_away_welcome_do_not_switch_scene(self) -> None:
+        ctrl, sess = self._make_controller(entities=self._default_entities("off"))
+        ctrl.store.set_screen_awake(False)
+        tts_spy = MagicMock(return_value={"ok": True})
+        ctrl.dispatcher.tts = tts_spy
+
+        warn_trig = RuleTrigger(
+            rule_id="auto_leave_warning",
+            title="即将自动离家",
+            reason="客厅持续无人，约 60 秒后将自动切换离家模式并关灯",
+            severity="info",
+            require_vlm=False,
+            vlm_prompt="",
+            speech="should be suppressed",
+            scene_id=None,
+        )
+        ctrl.vision._finalize_trigger(
+            warn_trig, warn_trig.reason, warn_trig.speech,
+            vlm_used=False, vlm_confirmed=False, degraded=False,
+        )
+        sess.post.assert_not_called()
+        tts_spy.speak.assert_not_called()
+        self.assertEqual(ctrl.store.arming_mode, "home")
+        self.assertFalse(ctrl.store.snapshot()["screen_awake"])
+
+        wh_no_light = RuleTrigger(
+            rule_id="welcome_home",
+            title="客厅迎宾联动",
+            reason="短时离场后检测到家庭成员回到客厅",
+            severity="info",
+            require_vlm=False,
+            vlm_prompt="",
+            speech="欢迎回来",
+            scene_id="scene.home_welcome",
+            meta={"from_away": False, "turn_on_light": False},
+        )
+        ctrl.vision._finalize_trigger(
+            wh_no_light, wh_no_light.reason, wh_no_light.speech,
+            vlm_used=False, vlm_confirmed=False, degraded=False,
+        )
+        sess.post.assert_not_called()
+        self.assertTrue(ctrl.store.snapshot()["screen_awake"])
+
+    def test_arming_mode_persists_across_restart_and_activity_rules(self) -> None:
+        with tempfile.TemporaryDirectory() as persist_tmp:
+            root = Path(persist_tmp)
+            cfg = deep_merge(
+                self.cfg,
+                {"vision": {"storage": {"db_path": "data/events.db"}}},
+            )
+            ctrl1 = PineaHomeController(cfg, base_dir=root)
+            mock_sess1 = MagicMock()
+            mock_sess1.post.return_value = _mock_response(200, [])
+            ctrl1.ha.session = mock_sess1
+            try:
+                ctrl1.set_arming_mode("away", source="manual")
+                self.assertEqual(ctrl1.store.arming_mode, "away")
+            finally:
+                ctrl1.close()
+
+            data_files = sorted(p.name for p in (root / "data").iterdir())
+            self.assertTrue(all(name.startswith("events.db") for name in data_files))
+
+            ctrl2 = PineaHomeController(cfg, base_dir=root)
+            mock_sess2 = MagicMock()
+            mock_sess2.post.return_value = _mock_response(200, [])
+            ctrl2.ha.session = mock_sess2
+            try:
+                self.assertEqual(ctrl2.store.arming_mode, "away")
+                self.assertEqual(ctrl2.store.snapshot()["active_scene"], "scene.leave_home")
+                # Cold start in home mode seeds _no_person_since to boot time so it won't auto-leave immediately.
+                ctrl2.set_arming_mode("home", source="manual")
+                ctrl2.rules._no_person_since = 100.0
+                ctrl2.handle_action("switch_tab", 1)
+                self.assertGreater(ctrl2.rules._no_person_since, 100.0)
+                with patch("main.threading.Thread"):
+                    ctrl2.start_voice_session()
+                ts_after_voice = ctrl2.rules._no_person_since
+                self.assertIsNotNone(ts_after_voice)
+                # vision:auto_leave must not call record_activity()
+                with patch.object(ctrl2.rules, "record_activity") as act_spy:
+                    ctrl2.trigger_scene("scene.leave_home", source="vision:auto_leave")
+                    act_spy.assert_not_called()
+            finally:
+                ctrl2.close()
+
+    def test_failed_turn_off_is_not_excluded_from_leave_audit(self) -> None:
+        cfg = deep_merge(
+            self.cfg,
+            {
+                "vision": {
+                    "rules": {
+                        "leave_audit": {
+                            "enabled": True,
+                            "check_entities": [SOFA_LIGHT_ID],
+                        }
+                    }
+                }
+            },
+        )
+        ctrl, sess = self._make_controller(cfg=cfg, entities=self._default_entities("on"))
+        bad_resp = MagicMock()
+        bad_resp.status_code = 500
+        bad_resp.text = "error"
+        bad_resp.raise_for_status.side_effect = requests.HTTPError("500 Server Error")
+        sess.post.return_value = bad_resp
+        with patch("ha.client.pytime.sleep"):
+            res = ctrl.trigger_scene("scene.leave_home", source="vision:auto_leave")
+        self.assertTrue(res["partial"])
+        self.assertFalse(res["actions"][0]["ok"])
+        events = ctrl.event_store.list_events(limit=10)
+        self.assertTrue(any(e["rule_id"] == "leave_audit" for e in events))
+        toast = ctrl.store.snapshot()["active_toast"]
+        self.assertIsNotNone(toast)
+        self.assertIn("离家防呆提醒", toast["title"])
+
+        # Succeeding turn_off excludes SOFA_LIGHT_ID from leave_audit.
+        ctrl2, sess2 = self._make_controller(cfg=cfg, entities=self._default_entities("on"))
+        sess2.post.return_value = _mock_response(200, [])
+        ctrl2.trigger_scene("scene.leave_home", source="vision:auto_leave")
+        events2 = ctrl2.event_store.list_events(limit=10)
+        self.assertFalse(any(e["rule_id"] == "leave_audit" for e in events2))
+
+    def test_restore_arming_state_uses_quiet_hours_and_ui_actions_record_activity(self) -> None:
+        with patch("main.is_quiet_now", return_value=True):
+            ctrl = PineaHomeController(deep_merge(self.cfg, {}), base_dir=Path(self.tmp.name))
+            self.addCleanup(ctrl.close)
+        self.assertEqual(
+            ctrl.store.snapshot()["vision_status"]["auto_leave_paused_reason"],
+            "quiet_hours",
+        )
+
+        with patch.object(ctrl.rules, "record_activity") as act_spy:
+            ctrl.handle_action("dismiss_toast", None)
+            ctrl.handle_action("close_voice", None)
+            with patch.object(ctrl.tools, "confirm_pending"):
+                ctrl.handle_action("resolve_confirm", {"confirm_id": "c1", "approved": True})
+            self.assertEqual(act_spy.call_count, 3)
 
 
 if __name__ == "__main__":
