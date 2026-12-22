@@ -53,7 +53,36 @@ def render_voice_overlay(
         "error": "未能听清",
     }
     phase_lbl = labels.get(phase, "语音控制")
-    if is_degraded and phase not in ("error", "degraded"):
+    if phase == "error":
+        err_msg = str(vs.get("error") or "")
+        recognition_tokens = ("未检测到有效语音", "未能识别", "未能听清")
+        service_tokens = (
+            "连接",
+            "超时",
+            "网络",
+            "预算",
+            "鉴权",
+            "服务",
+            "失败",
+            "异常",
+            "HTTP",
+            "401",
+            "403",
+            "Audio",
+            "实时对话",
+        )
+        is_recognition_err = bool(err_msg) and any(
+            tok in err_msg for tok in recognition_tokens
+        )
+        if is_realtime:
+            phase_lbl = "未能听清" if is_recognition_err else "对话连接异常"
+        elif (
+            err_msg
+            and any(tok in err_msg for tok in service_tokens)
+            and not is_recognition_err
+        ):
+            phase_lbl = "语音服务异常"
+    elif is_degraded and phase != "degraded":
         phase_lbl = "实时已降级 · 本地语音"
     accent = (
         RGB_TEAL

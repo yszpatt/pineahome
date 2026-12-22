@@ -5,13 +5,14 @@ import sys
 import threading
 import time
 import unittest
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 from PIL import Image
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from config import APP_DIR, deep_merge, load_config
+from core.alert_dispatcher import AlertDispatcher
 from core.event_bus import EventBus
 from core.state_store import StateStore
 from vision.pipeline import VisionPipeline
@@ -347,6 +348,361 @@ class VisionPipelineAsyncTests(unittest.TestCase):
         self.assertAlmostEqual(VisionPipeline._compute_loop_sleep_s(1, 0.49), 0.51, places=6)
         # Safe bounds for invalid/edge inputs.
         self.assertAlmostEqual(VisionPipeline._compute_loop_sleep_s(0, -0.5), 1.0, places=6)
+
+    def test_slow_auto_leave_warning_tts_does_not_block_loop_or_reset_countdown(self) -> None:
+        cfg = deep_merge(
+            load_config(APP_DIR, picoclaw_dir=None, modelbest_dir=None, include_local=False),
+            {
+                "vision": {
+                    "idle_fps": 100,
+                    "active_fps": 100,
+                    "motion": {"enabled": False},
+                    "schedule": {"quiet_hours_enabled": False},
+                    "rules": {
+                        "welcome_home": {"enabled": False},
+                        "pet_on_sofa": {"enabled": False},
+                        "fall_guard": {"enabled": False},
+                        "auto_leave": {
+                            "enabled": True,
+                            "threshold_s": 300.0,
+                            "pre_off_warn_s": 60.0,
+                            "person_confirm_s": 2.0,
+                            "cooldown_s": 600.0,
+                            "scene_id": "scene.leave_home",
+                        },
+                    },
+                }
+            },
+        )
+        store = StateStore(cfg)
+        bus = EventBus()
+        rules = SpatialRuleEngine(cfg)
+        tools = MagicMock()
+        vlm = SlowFakeVLM(delay=0.01)
+
+        tts_entered = threading.Event()
+        tts_release = threading.Event()
+        tts_calls: list[tuple[str, str]] = []
+
+        def _slow_speak(text: str, priority: str = "normal", prompt_id: str = ""):
+            tts_calls.append((prompt_id, text))
+            if prompt_id == "auto_leave_warning":
+                tts_entered.set()
+                tts_release.wait(timeout=6.0)
+            return {"ok": True}
+
+        tts = MagicMock()
+        tts.speak.side_effect = _slow_speak
+        dispatcher = AlertDispatcher(
+            store,
+            tts_router=tts,
+            cfg_getter=lambda: cfg,
+            async_tts=True,
+        )
+        scene_calls: list[tuple[str, str]] = []
+        pipe = VisionPipeline(
+            cfg,
+            rules,
+            vlm,
+            tools,
+            tts,
+            store,
+            bus,
+            alert_dispatcher=dispatcher,
+            scene_trigger=lambda sid, src: scene_calls.append((sid, src)) or {"ok": True},
+            async_tts=True,
+        )
+        cam = FakeCam(lambda _i: _make_frame(120))
+        pipe._cam = cam
+        pipe._detector_mode = "npu"
+        pipe._detect_frame = lambda _frame: []
+
+        clock_lock = threading.Lock()
+        fake_now = [1239.0]
+
+        def _fake_mono() -> float:
+            with clock_lock:
+                return fake_now[0]
+
+        def _set_now(val: float) -> None:
+            with clock_lock:
+                fake_now[0] = val
+
+        rules._last_arming_mode = "home"
+        rules._no_person_since = 1000.0
+        rules._last_eval_ts = 1239.0
+        pipe._last_eval_mono = 1239.0
+
+        gap_spy = MagicMock(wraps=rules.reset_tracking_after_gap)
+        rules.reset_tracking_after_gap = gap_spy
+        real_monotonic = time.monotonic
+
+        try:
+            with (
+                patch("vision.pipeline.time.monotonic", side_effect=_fake_mono),
+                patch("vision.rules.time.monotonic", side_effect=_fake_mono),
+            ):
+                pipe.start()
+                self.assertTrue(self._wait_for(lambda: cam.reads >= 1, timeout=1.5))
+
+                # Advance to warning window (elapsed=240.2s, remaining=59.8s).
+                t_wall_start = real_monotonic()
+                _set_now(1240.2)
+                self.assertTrue(tts_entered.wait(timeout=1.5))
+                self.assertTrue(rules._pre_off_warned)
+                self.assertIn("将自动切换离家模式", store.snapshot()["vision_status"]["last_summary"])
+
+                # While warning TTS is still blocked (>5s wall-equivalent), advance fake time by 7s in <=2s steps.
+                for step_t in (1241.5, 1243.0, 1244.5, 1246.0, 1247.5):
+                    prev_reads = cam.reads
+                    _set_now(step_t)
+                    self.assertTrue(self._wait_for(lambda r=prev_reads: cam.reads > r, timeout=1.5))
+                self.assertLess(real_monotonic() - t_wall_start, 2.0)
+                self.assertFalse(tts_release.is_set())
+                gap_spy.assert_not_called()
+                self.assertTrue(rules._pre_off_warned)
+                self.assertIn("将自动切换离家模式", store.snapshot()["vision_status"]["last_summary"])
+
+                # Continue advancing fake clock to 60s after warning -> auto_leave fires cleanly.
+                cur_t = 1247.5
+                while cur_t < 1301.0:
+                    cur_t = min(1301.0, cur_t + 2.0)
+                    prev_reads = cam.reads
+                    _set_now(cur_t)
+                    self.assertTrue(self._wait_for(lambda r=prev_reads: cam.reads > r, timeout=1.5))
+
+                self.assertTrue(
+                    self._wait_for(lambda: ("scene.leave_home", "vision:auto_leave") in scene_calls, timeout=1.5)
+                )
+                gap_spy.assert_not_called()
+                self.assertIn("自动切换离家模式", store.snapshot()["vision_status"]["last_summary"])
+                self.assertNotIn("将自动切换离家模式", store.snapshot()["vision_status"]["last_summary"])
+        finally:
+            tts_release.set()
+            pipe.wait_tts_idle(timeout=2.0)
+            pipe.stop()
+            dispatcher.close(timeout=2.0)
+
+        self.assertFalse(dispatcher.tts_stats()["thread_alive"])
+        self.assertFalse(pipe._tts_worker.stats()["thread_alive"])
+
+    def test_stream_gap_excludes_trigger_duration_resets_on_real_gap_and_clears_last_summary(self) -> None:
+        from vision.rules import Detection
+
+        cfg = deep_merge(
+            load_config(APP_DIR, picoclaw_dir=None, modelbest_dir=None, include_local=False),
+            {
+                "vision": {
+                    "idle_fps": 100,
+                    "active_fps": 100,
+                    "motion": {"enabled": False},
+                    "schedule": {"quiet_hours_enabled": False},
+                    "rules": {
+                        "welcome_home": {"enabled": False},
+                        "pet_on_sofa": {"enabled": False},
+                        "fall_guard": {"enabled": False},
+                        "auto_leave": {
+                            "enabled": True,
+                            "threshold_s": 300.0,
+                            "pre_off_warn_s": 60.0,
+                            "person_confirm_s": 2.0,
+                            "cooldown_s": 600.0,
+                            "scene_id": "scene.leave_home",
+                        },
+                    },
+                }
+            },
+        )
+        store = StateStore(cfg)
+        bus = EventBus()
+        rules = SpatialRuleEngine(cfg)
+        tools = MagicMock()
+        vlm = SlowFakeVLM(delay=0.01)
+
+        clock_lock = threading.Lock()
+        fake_now = [2239.0]
+
+        def _fake_mono() -> float:
+            with clock_lock:
+                return fake_now[0]
+
+        def _set_now(val: float) -> None:
+            with clock_lock:
+                fake_now[0] = val
+
+        def _advance_now(delta: float) -> None:
+            with clock_lock:
+                fake_now[0] += delta
+
+        def _sync_slow_speak(_text: str, priority: str = "normal", prompt_id: str = ""):
+            del priority
+            if prompt_id == "auto_leave_warning":
+                # Simulate a >5s trigger/dispatch duration inside _handle_trigger.
+                _advance_now(5.5)
+            return {"ok": True}
+
+        tts = MagicMock()
+        tts.speak.side_effect = _sync_slow_speak
+        dispatcher = AlertDispatcher(
+            store,
+            tts_router=tts,
+            cfg_getter=lambda: cfg,
+            async_tts=False,
+        )
+        pipe = VisionPipeline(
+            cfg,
+            rules,
+            vlm,
+            tools,
+            tts,
+            store,
+            bus,
+            alert_dispatcher=dispatcher,
+            async_tts=False,
+        )
+
+        stall_next_read = threading.Event()
+        current_dets: list[Detection] = []
+        dets_lock = threading.Lock()
+
+        def _read_frame(_i: int):
+            if stall_next_read.is_set():
+                stall_next_read.clear()
+                _advance_now(6.5)
+            return _make_frame(120)
+
+        def _detect(_frame):
+            with dets_lock:
+                return list(current_dets)
+
+        cam = FakeCam(_read_frame)
+        pipe._cam = cam
+        pipe._detector_mode = "npu"
+        pipe._detect_frame = _detect
+
+        rules._last_arming_mode = "home"
+        rules._no_person_since = 2000.0
+        rules._last_eval_ts = 2239.0
+        pipe._last_eval_mono = 2239.0
+
+        gap_spy = MagicMock(wraps=rules.reset_tracking_after_gap)
+        rules.reset_tracking_after_gap = gap_spy
+
+        try:
+            with (
+                patch("vision.pipeline.time.monotonic", side_effect=_fake_mono),
+                patch("vision.rules.time.monotonic", side_effect=_fake_mono),
+            ):
+                pipe.start()
+                self.assertTrue(self._wait_for(lambda: cam.reads >= 1, timeout=1.5))
+
+                # Part A: trigger callback advances clock by 5.5s (>5.0s gap_limit).
+                # Next frame (+0.5s after callback finishes) must NOT trigger stream_gap reset.
+                _set_now(2240.2)
+                self.assertTrue(self._wait_for(lambda: rules._pre_off_warned, timeout=1.5))
+                prev_reads = cam.reads
+                _advance_now(0.5)
+                self.assertTrue(self._wait_for(lambda r=prev_reads: cam.reads > r, timeout=1.5))
+                gap_spy.assert_not_called()
+                self.assertTrue(rules._pre_off_warned)
+                self.assertIn("将自动切换离家模式", store.snapshot()["vision_status"]["last_summary"])
+
+                # Part B: genuine 6.5s camera stall triggers stream_gap reset & clears last_summary.
+                prev_reads = cam.reads
+                stall_next_read.set()
+                self.assertTrue(self._wait_for(lambda r=prev_reads: cam.reads > r, timeout=1.5))
+                self.assertTrue(self._wait_for(lambda: gap_spy.call_count == 1, timeout=1.5))
+                self.assertEqual(gap_spy.call_args.kwargs.get("reason"), "stream_gap")
+                self.assertFalse(rules._pre_off_warned)
+                self.assertEqual(store.snapshot()["vision_status"]["last_summary"], "")
+                self.assertAlmostEqual(
+                    store.snapshot()["vision_status"]["auto_leave_remaining_s"],
+                    300.0,
+                    places=1,
+                )
+
+                # Part C: re-enter warning, then confirmed person return clears stale last_summary.
+                cur_t = _fake_mono()
+                rules._no_person_since = cur_t - 240.5
+                prev_reads = cam.reads
+                _advance_now(0.5)
+                self.assertTrue(self._wait_for(lambda r=prev_reads: cam.reads > r, timeout=1.5))
+                self.assertTrue(self._wait_for(lambda: rules._pre_off_warned, timeout=1.5))
+                self.assertIn("将自动切换离家模式", store.snapshot()["vision_status"]["last_summary"])
+
+                with dets_lock:
+                    current_dets[:] = [Detection("person", 0.92, (0.1, 0.2, 0.4, 0.9))]
+                for _ in range(3):
+                    prev_reads = cam.reads
+                    _advance_now(1.0)
+                    self.assertTrue(self._wait_for(lambda r=prev_reads: cam.reads > r, timeout=1.5))
+                self.assertTrue(self._wait_for(lambda: not rules._pre_off_warned, timeout=1.5))
+                self.assertEqual(store.snapshot()["vision_status"]["last_summary"], "")
+        finally:
+            pipe.stop()
+            dispatcher.close(timeout=2.0)
+
+    def test_clear_stale_warning_summary_does_not_clobber_newer_rule_summary(self) -> None:
+        vlm = SlowFakeVLM(delay=0.01)
+        pipe, store, _bus = self._make_pipeline(vlm)
+
+        warn_version = pipe._update_vision_summary(
+            "auto_leave_warning", last_summary="将于 60 秒后自动切换离家模式"
+        )
+        pipe._update_vision_summary("fall_guard", last_summary="疑似跌倒看护告警")
+
+        # Stale precomputed version must not clear a newer rule summary.
+        self.assertFalse(
+            pipe.clear_stale_warning_summary(reason="stream_gap", expected_version=warn_version)
+        )
+        self.assertEqual(store.snapshot()["vision_status"]["last_summary"], "疑似跌倒看护告警")
+
+        # Even unconditional clears must respect the newer owner.
+        self.assertFalse(pipe.clear_stale_warning_summary(reason="stream_gap"))
+        self.assertEqual(store.snapshot()["vision_status"]["last_summary"], "疑似跌倒看护告警")
+        self.assertEqual(pipe._last_summary_rule_id, "fall_guard")
+
+        pipe._update_vision_summary("auto_leave", last_summary="已自动切换离家模式")
+        self.assertFalse(pipe.clear_stale_warning_summary(reason="activity"))
+        self.assertEqual(store.snapshot()["vision_status"]["last_summary"], "已自动切换离家模式")
+
+        # Genuine stale auto_leave_warning summaries still clear.
+        pipe._update_vision_summary(
+            "auto_leave_warning", last_summary="将于 30 秒后自动切换离家模式"
+        )
+        self.assertTrue(pipe.clear_stale_warning_summary(reason="activity"))
+        self.assertEqual(store.snapshot()["vision_status"]["last_summary"], "")
+        self.assertEqual(pipe._last_summary_rule_id, "")
+
+    def test_clear_stale_warning_summary_concurrent_new_rule_write_is_preserved(self) -> None:
+        vlm = SlowFakeVLM(delay=0.01)
+        pipe, store, _bus = self._make_pipeline(vlm)
+        for i in range(20):
+            pipe._update_vision_summary(
+                "auto_leave_warning", last_summary="将于 30 秒后自动切换离家模式"
+            )
+            barrier = threading.Barrier(2)
+
+            def _clear() -> None:
+                barrier.wait(timeout=2.0)
+                pipe.clear_stale_warning_summary(reason="stream_gap")
+
+            def _write() -> None:
+                barrier.wait(timeout=2.0)
+                pipe._update_vision_summary(
+                    "fall_guard", last_summary=f"并发跌倒告警-{i}"
+                )
+
+            t_clear = threading.Thread(target=_clear)
+            t_write = threading.Thread(target=_write)
+            t_clear.start()
+            t_write.start()
+            t_clear.join(timeout=2.0)
+            t_write.join(timeout=2.0)
+            self.assertEqual(
+                store.snapshot()["vision_status"]["last_summary"], f"并发跌倒告警-{i}"
+            )
+            self.assertEqual(pipe._last_summary_rule_id, "fall_guard")
 
 
 if __name__ == "__main__":

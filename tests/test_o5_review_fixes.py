@@ -23,7 +23,7 @@ import yaml
 from config import APP_DIR, deep_merge, load_config, validate_config
 from core.event_bus import EventBus
 from core.modelbest_auth import ModelBestDeviceSigner
-from core.o5_protocol import O5ProtocolCodec, SILENT_UNIT_16K, open_o5_ws
+from core.o5_protocol import O5ProtocolCodec, SILENT_UNIT_16K, SILENT_UNIT_16K_F32, open_o5_ws
 from core.state_store import StateStore
 from ha.client import HomeAssistantClient
 from ha.tools import HAToolExecutor
@@ -390,6 +390,10 @@ class VisionAskRoutingRegressionTests(unittest.TestCase):
 
     def test_safe_http_model_blocks_o5_realtime_ids(self) -> None:
         for model_id in (
+            "MiniCPM-o-5.5",
+            "minicpm-o-5.5",
+            "modelbest/MiniCPM-o-5.5",
+            "models/minicpm-o-5.0",
             "MiniCPM-o-5.0",
             "minicpm-o-5.0",
             "minicpm-o5-realtime",
@@ -417,6 +421,18 @@ class VisionAskRoutingRegressionTests(unittest.TestCase):
             cfg_ok, MagicMock(), StateStore(cfg_ok), session=MagicMock()
         )
         self.assertEqual(agent_ok._safe_http_model(), "MiniCPM-V-4.7-35B-A3B")
+        cfg_ok_pref = _base_cfg(
+            {
+                "ai": {
+                    "protocol": "chat_completions",
+                    "model": "modelbest/MiniCPM-V-4.7-35B-A3B",
+                }
+            }
+        )
+        agent_ok_pref = VoiceIntentAgent(
+            cfg_ok_pref, MagicMock(), StateStore(cfg_ok_pref), session=MagicMock()
+        )
+        self.assertEqual(agent_ok_pref._safe_http_model(), "modelbest/MiniCPM-V-4.7-35B-A3B")
 
 
 class DuplexAudioRegressionTests(unittest.TestCase):
@@ -434,25 +450,32 @@ class DuplexAudioRegressionTests(unittest.TestCase):
                 root,
                 "hwref_capture.py",
                 "#!/usr/bin/env python3\n"
-                "import sys, time, pathlib\n"
+                "import struct, sys, time, pathlib\n"
                 "time.sleep(0.25)\n"
-                f"data = sys.stdin.buffer.read(4800)\n"
+                f"data = sys.stdin.buffer.read(5 + 4800)\n"
                 f"pathlib.Path({str(out)!r}).write_bytes(data)\n",
             )
-            backend = HwRefCaptureBackend(script, play_rate=48000)
+            backend = HwRefCaptureBackend(script, route=3, play_rate=48000)
             self.assertTrue(backend.available)
             self.assertTrue(backend.open())
             try:
-                payload = b"\x11\x22" * 2400  # 4800 bytes
+                self.assertIn("--route", backend.last_cmd)
+                self.assertEqual(backend.last_cmd[backend.last_cmd.index("--route") + 1], "3")
+                self.assertIn("--play-rate", backend.last_cmd)
+                self.assertEqual(backend.last_cmd[backend.last_cmd.index("--play-rate") + 1], "48000")
+                payload = b"\x11\x22" * 2400  # 4800 bytes @ 24kHz stdin rate (= 0.1s)
                 t0 = time.monotonic()
                 before = backend._play_until
                 backend.write(payload)
                 elapsed = time.monotonic() - t0
                 self.assertLess(elapsed, 0.15)
-                self.assertTrue(_wait_until(lambda: out.is_file() and out.stat().st_size == 4800, timeout=2.0))
-                self.assertEqual(out.read_bytes(), payload)
+                self.assertTrue(_wait_until(lambda: out.is_file() and out.stat().st_size == 4805, timeout=2.0))
+                raw = out.read_bytes()
+                self.assertEqual(raw[:5], b"P" + (4800).to_bytes(4, "little"))
+                self.assertEqual(raw[5:], payload)
+                # o5-hwref-capture always accepts 24kHz PCM16 on stdin and resamples internally to --play-rate.
                 dur = backend._play_until - max(before, t0)
-                self.assertAlmostEqual(dur, 4800 / float(48000 * 2), delta=0.03)
+                self.assertAlmostEqual(dur, 4800 / float(24000 * 2), delta=0.03)
             finally:
                 backend.close()
 
@@ -856,8 +879,8 @@ class ShortSessionTruncationRegressionTests(unittest.TestCase):
         self.assertTrue(appends[0]["input"].get("video_frames"))
         tick_input = appends[1]["input"]
         self.assertNotIn("video_frames", tick_input)
-        self.assertEqual(base64.b64decode(tick_input["audio"]), SILENT_UNIT_16K)
-        self.assertEqual(base64.b64decode(tick_input["audio"]), b"\x00" * 32000)
+        self.assertEqual(base64.b64decode(tick_input["audio"]), SILENT_UNIT_16K_F32)
+        self.assertEqual(base64.b64decode(tick_input["audio"]), b"\x00" * 64000)
 
     def test_probe_vision_receives_multi_delta_across_pause_and_ticks(self) -> None:
         ws, conn = self._make_session_ws()
@@ -903,7 +926,34 @@ class ShortSessionTruncationRegressionTests(unittest.TestCase):
         self.assertGreaterEqual(len(appends), 2)
         tick_input = appends[1]["input"]
         self.assertNotIn("video_frames", tick_input)
-        self.assertEqual(base64.b64decode(tick_input["audio"]), SILENT_UNIT_16K)
+        self.assertEqual(base64.b64decode(tick_input["audio"]), SILENT_UNIT_16K_F32)
+
+    def test_oneshot_survives_empty_early_done_event_before_text(self) -> None:
+        ws, conn = self._make_session_ws()
+        started = {"v": False}
+
+        def responder(w, data) -> None:
+            kind = data.get("type")
+            if kind == "session.init":
+                w.push({"type": "session.created", "session_id": "sess-early-done"})
+            elif kind == "input.append" and not started["v"]:
+                started["v"] = True
+                loop = asyncio.get_running_loop()
+                # Empty DoneEvent before any TextDeltaEvent must not end the turn prematurely.
+                w.push({"type": "response.done", "text": ""})
+                loop.call_later(
+                    0.35,
+                    w.push,
+                    {"type": "response.output.delta", "kind": "text", "text": "已收到你的问题", "done": True},
+                )
+
+        ws.responder = responder
+        client = O5OneShotVisionClient(
+            _base_cfg({"ai": {"timeout_s": 4.0}}),
+            connect_fn=conn,
+        )
+        res = client.run("你好", timeout_s=4.0, generate_audio=False)
+        self.assertEqual(res["text"], "已收到你的问题")
 
 
 

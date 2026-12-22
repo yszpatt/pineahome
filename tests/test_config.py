@@ -315,7 +315,15 @@ class ConfigTests(unittest.TestCase):
         self.assertTrue(al["pause_in_night"])
         self.assertTrue(al["pause_in_quiet_hours"])
         self.assertEqual(al["scene_id"], "scene.leave_home")
-        self.assertEqual(al["speech"], "")
+        self.assertEqual(al["speech"], "已进入离家守护模式")
+        self.assertEqual(al["warn_speech"], "客厅无人，即将进入离家守护模式")
+        self.assertEqual(cfg["voice"]["local_speaker_enabled"], True)
+        self.assertEqual(cfg["voice"]["local_speaker_gain"], 45)
+        self.assertEqual(cfg["voice"]["guard_prompt_mode"], "static_wav")
+        self.assertEqual(cfg["voice"]["duplex"]["hwref_route"], 3)
+        self.assertEqual(cfg["voice"]["duplex"]["hwref_play_rate"], 48000)
+        self.assertEqual(cfg["ai"]["model"], "MiniCPM-o-5.5")
+        self.assertEqual(cfg["ai"]["realtime"]["audio_output_format"], "auto")
         self.assertIn("light.philips_cn_53515531_bulb_s_2_light", la["check_entities"])
 
         # Valid 180/300 default and tight test values 20/30 pass.
@@ -384,6 +392,14 @@ class ConfigTests(unittest.TestCase):
             {"vision": {"rules": {"welcome_home": {"absence_threshold_s": 1e9}}}},
             {"vision": {"rules": {"pet_on_sofa": {"dwell_s": 1e9}}}},
             {"vision": {"rules": {"fall_guard": {"dwell_s": 1e9}}}},
+            {"voice": {"local_speaker_gain": 91}},
+            {"voice": {"local_speaker_gain": -1}},
+            {"voice": {"local_speaker_gain": True}},
+            {"voice": {"guard_prompt_mode": "melotts"}},
+            {"voice": {"duplex": {"hwref_route": 5}}},
+            {"voice": {"duplex": {"hwref_route": 1.5}}},
+            {"voice": {"duplex": {"hwref_play_rate": 44100}}},
+            {"ai": {"realtime": {"audio_output_format": "mp3"}}},
         ]
         for patch_cfg in bad_cases:
             with self.subTest(patch_cfg=patch_cfg):

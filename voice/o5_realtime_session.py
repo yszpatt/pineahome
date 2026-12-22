@@ -1,10 +1,11 @@
-"""Realtime `MiniCPM-o-5.0` WebSocket session and one-shot vision client."""
+"""Realtime `MiniCPM-o-5.5` WebSocket session and one-shot vision client."""
 from __future__ import annotations
 
 import asyncio
 import inspect
 import json
 import logging
+import re
 import threading
 import time
 from typing import Any, Callable
@@ -18,6 +19,7 @@ from core.modelbest_auth import (
 from core.o5_protocol import (
     AudioDeltaEvent,
     ClosedEvent,
+    DEFAULT_VOICE,
     DoneEvent,
     ErrorEvent,
     ListenEvent,
@@ -32,6 +34,7 @@ from core.o5_protocol import (
     TextDeltaEvent,
     ToolCallEvent,
     UNIT_BYTES_16K_PCM16,
+    normalize_audio_output_format,
     normalize_o5_mode,
     normalize_protocol_version,
     open_o5_ws,
@@ -42,14 +45,17 @@ from core.o5_protocol import (
 )
 from vision.vlm_client import is_cloud_upload_allowed
 from voice.duplex_audio import DuplexAudioPipeline
+from voice.voice_ref import load_reference_wav_bytes
 
 logger = logging.getLogger(__name__)
 
 DEFAULT_SYSTEM_PROMPT = (
     "你是客厅桌面智能家居中控助手 PineaHome。请优先通过工具调用控制设备或查询状态，"
     "用简洁友好的中文自然语音回复（一般不超过40字）。"
+    "控制灯光请调用 ha_control_light(entity_id, on=true/false)，不要仅口头承诺而不调用工具。"
     "门锁解锁等高风险操作需要等待用户在屏幕弹窗确认；受保护的关键供电实体严禁控制。"
 )
+DEFAULT_CONNECT_TIMEOUT_S = 6.5
 TOOL_CALL_TIMEOUT_S = 6.0
 SHORT_SESSION_TEXT_IDLE_TIMEOUT_S = 2.8
 SHORT_SESSION_TICK_INTERVAL_S = 1.0
@@ -60,6 +66,37 @@ DEFAULT_ONE_SHOT_SYSTEM = (
     "你是客厅智能家居空间理解助手。请严格返回 JSON: "
     '{"confirmed": bool, "summary": string, "speech": string, "actions": []}'
 )
+
+
+_REDACT_BEARER_RE = re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]+")
+_REDACT_SK_RE = re.compile(r"\bsk-[A-Za-z0-9._-]{4,}")
+_REDACT_SIGNATURE_RE = re.compile(r"(?i)\b(Signature(?:-Input)?\s*[=:]\s*)[^\s,;]+")
+
+
+def _redact_secret_text(text: Any, secret: str = "") -> str:
+    msg = str(text or "")
+    key = str(secret or "").strip()
+    if key:
+        msg = msg.replace(key, "***")
+    msg = _REDACT_BEARER_RE.sub("Bearer ***", msg)
+    msg = _REDACT_SK_RE.sub("sk-***", msg)
+    msg = _REDACT_SIGNATURE_RE.sub(r"\1***", msg)
+    return msg
+
+
+def _is_transient_ws_error(exc: BaseException | None, error_code: str = "") -> bool:
+    code = str(error_code or "").strip().lower()
+    if code in ("unauthorized", "unconfigured", "signing_failed", "invalid_url", "budget_exhausted"):
+        return False
+    if exc is not None:
+        msg = str(exc).lower()
+        if any(tok in msg for tok in ("401", "403", "unauthorized", "forbidden", "invalid_api_key")):
+            return False
+        if isinstance(exc, (TimeoutError, asyncio.TimeoutError, ConnectionError)):
+            return True
+        if "ConnectionClosed" in type(exc).__name__:
+            return True
+    return code in ("handshake_timeout",)
 
 
 class O5RealtimeError(RuntimeError):
@@ -168,7 +205,7 @@ def resolve_o5_ws_target(
         raw_url = "ws://" + raw_url[len("http://") :]
     elif raw_url.startswith("https://"):
         raw_url = "wss://" + raw_url[len("https://") :]
-    model_id = str(model if model is not None else ai.get("model", "MiniCPM-o-5.0") or "MiniCPM-o-5.0").strip()
+    model_id = str(model if model is not None else ai.get("model", "MiniCPM-o-5.5") or "MiniCPM-o-5.5").strip()
     omni = str(omni_mode if omni_mode is not None else rt.get("omni_mode", "video") or "video").strip()
     pv = normalize_protocol_version(
         protocol_version if protocol_version is not None else rt.get("protocol_version", "5"),
@@ -207,6 +244,88 @@ def resolve_o5_ws_target(
     return ws_url, headers, label, pv
 
 
+_COMMIT_ACTION_RE = re.compile(
+    r"^(?:好的|好呀|没问题|收到|明白|行|嗯好的|嗯)[，,。！!\s]*"
+    r"(?:我)?(?:这就|马上|立刻|正在|现在|已)?(?:为您|帮你|帮您|给您|替你|替您)?"
+    r"(打开|开启|关闭|关掉|关上|调暗|调亮)\s*([^，,。！!？?\s]{1,18})"
+)
+_NEGATION_PREFIX_RE = re.compile(r"(?:不|别|不要|没|未|先不|暂不)(?:帮|给|替|为)?(?:您|你)?(?:打开|开启|关闭|关掉|关上)")
+
+
+def _parse_committed_device_action(
+    reply_text: str,
+    cfg: dict[str, Any],
+) -> tuple[str, dict[str, Any]] | None:
+    """Extract a conservative (tool_name, args) only from explicit assistant commitments.
+
+    Used only when ``MiniCPM-o-5.5`` in ``full_duplex`` mode verbally confirms a safe
+    local smart-home action (e.g. '好的，这就为您关闭沙发灯。') without emitting a
+    native ``tool_call`` event. Never triggers high-risk domains like ``lock``.
+    """
+    text = str(reply_text or "").strip()
+    if not text or _NEGATION_PREFIX_RE.search(text):
+        return None
+    m = _COMMIT_ACTION_RE.search(text)
+    if not m:
+        return None
+    verb, target = m.group(1), m.group(2).strip()
+    if not target:
+        return None
+    # Match configured scenes first
+    scenes = cfg.get("scenes") if isinstance(cfg, dict) else []
+    for sc in scenes or []:
+        if not isinstance(sc, dict):
+            continue
+        names = [str(sc.get("name", "")).strip()] + [str(a).strip() for a in (sc.get("aliases") or [])]
+        if any(n and (n in target or target in n) for n in names if n):
+            return "ha_trigger_scene", {"scene_id": str(sc.get("id", "")), "source": "voice:o5_fallback"}
+    # Match configured safe devices by longest name/alias
+    candidates: list[tuple[str, dict[str, Any]]] = []
+    for room in (cfg.get("rooms") if isinstance(cfg, dict) else []) or []:
+        if not isinstance(room, dict):
+            continue
+        for dev in room.get("devices") or []:
+            if not isinstance(dev, dict):
+                continue
+            eid = str(dev.get("entity_id", "")).strip()
+            dtype = str(dev.get("type", "")).strip().lower()
+            if not eid or dtype not in ("light", "cover", "switch"):
+                continue
+            names = [str(dev.get("name", "")).strip()] + [str(a).strip() for a in (dev.get("aliases") or [])]
+            for nm in names:
+                if nm:
+                    candidates.append((nm, dev))
+    candidates.sort(key=lambda pair: len(pair[0]), reverse=True)
+    matched: dict[str, Any] | None = None
+    norm_target = re.sub(r"\s+", "", target).lower()
+    for nm, dev in candidates:
+        norm_nm = re.sub(r"\s+", "", nm).lower()
+        if norm_nm and (norm_nm == norm_target or norm_nm in norm_target or norm_target in norm_nm):
+            matched = dev
+            break
+    if matched is None:
+        return None
+    eid = str(matched["entity_id"]).strip()
+    dtype = str(matched.get("type", "")).strip().lower()
+    is_on = verb in ("打开", "开启", "调亮", "调暗")
+    if dtype == "light":
+        args: dict[str, Any] = {"entity_id": eid, "on": is_on}
+        if verb == "调暗":
+            args["brightness_pct"] = 25
+        elif verb == "调亮":
+            args["brightness_pct"] = 100
+        return "ha_control_light", args
+    if dtype == "cover":
+        return "ha_control_cover", {"entity_id": eid, "action": "open" if is_on else "close"}
+    if dtype == "switch":
+        return "ha_call_service", {
+            "domain": "switch",
+            "service": "turn_on" if is_on else "turn_off",
+            "entity_id": eid,
+        }
+    return None
+
+
 def _default_system_prompt(cfg: dict[str, Any], store: Any = None) -> str:
     rt = _rt_cfg(cfg)
     override = str(rt.get("system_prompt", "") or "").strip()
@@ -222,6 +341,7 @@ def _default_system_prompt(cfg: dict[str, Any], store: Any = None) -> str:
                 "devices": [
                     {
                         "name": d.get("name", ""),
+                        "aliases": [str(a) for a in (d.get("aliases") or []) if str(a).strip()],
                         "entity_id": d.get("entity_id", ""),
                         "type": d.get("type", ""),
                     }
@@ -287,6 +407,7 @@ class O5RealtimeSession:
         manage_wake: bool = True,
         unit_interval_s: float | None = None,
         connect_timeout_s: float | None = None,
+        connect_retries: int | None = None,
         clock: Callable[[], float] = time.monotonic,
         **kwargs: Any,
     ) -> None:
@@ -294,6 +415,7 @@ class O5RealtimeSession:
             vision_pipeline = kwargs.pop("vision", None)
         if audio_pipeline is None:
             audio_pipeline = kwargs.pop("audio", None) or kwargs.pop("duplex_audio", None)
+        self.audio_mgr = kwargs.pop("audio_mgr", None)
         if wake_listener is None:
             wake_listener = kwargs.pop("wake", None)
         if ws_connect is None:
@@ -304,6 +426,7 @@ class O5RealtimeSession:
             budget_guard = kwargs.pop("budget_check", None)
         if on_state is None:
             on_state = kwargs.pop("state_callback", None)
+        self.base_dir = kwargs.pop("base_dir", None)
 
         self.cfg = cfg
         self.store = store
@@ -329,7 +452,7 @@ class O5RealtimeSession:
         connect_timeout = (
             connect_timeout_s
             if connect_timeout_s is not None
-            else float(_rt_cfg(cfg).get("connect_timeout_s", 15.0) or 15.0)
+            else float(_rt_cfg(cfg).get("connect_timeout_s", DEFAULT_CONNECT_TIMEOUT_S) or DEFAULT_CONNECT_TIMEOUT_S)
         )
         self._connect_timeout_s = max(1.0, connect_timeout)
 
@@ -338,17 +461,32 @@ class O5RealtimeSession:
         self.omni_mode = str(rt.get("omni_mode", "video") or "video").strip().lower()
         self.mode = normalize_o5_mode(rt.get("mode", "full_duplex"), "full_duplex")
         self.input_mode = str(rt.get("input_mode", "fc_duplex") or "fc_duplex").strip().lower()
-        self.voice = str(rt.get("voice", "builtin:ref_minicpm_signature_fix.wav") or "")
+        self.voice = str(rt.get("voice", DEFAULT_VOICE) or DEFAULT_VOICE)
         self.enable_video = bool(rt.get("enable_video", True))
         self.video_jpeg_quality = int(rt.get("video_jpeg_quality", 60) or 60)
         self.idle_timeout_s = float(rt.get("idle_timeout_s", 25.0) or 25.0)
         self.max_session_s = float(rt.get("max_session_s", 180.0) or 180.0)
         self.allow_barge_in = bool(rt.get("allow_barge_in", True))
         self.fallback_to_legacy_voice = bool(rt.get("fallback_to_legacy_voice", True))
+        self.audio_output_format = normalize_audio_output_format(
+            rt.get("audio_output_format", "auto")
+        )
+        retries_raw = (
+            connect_retries
+            if connect_retries is not None
+            else rt.get("connect_retries", 1)
+        )
+        try:
+            self._connect_retries = max(0, min(2, int(retries_raw if retries_raw is not None else 1)))
+        except (TypeError, ValueError):
+            self._connect_retries = 1
 
         self._audio = audio_pipeline
         self._owns_audio = audio_pipeline is None
-        self.codec = O5ProtocolCodec(self.protocol_version)
+        self.codec = O5ProtocolCodec(
+            self.protocol_version,
+            audio_output_format=self.audio_output_format,
+        )
         self.state = "idle"
         self.last_state = "idle"
         self.outcome: str | None = None
@@ -368,6 +506,9 @@ class O5RealtimeSession:
         self.stop_reason = ""
 
         self._stop_event = threading.Event()
+        self._external_stop = False
+        self._last_connect_exc: BaseException | None = None
+        self._attempt_can_retry = False
         self._thread: threading.Thread | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
         self._async_stop: asyncio.Event | None = None
@@ -377,6 +518,8 @@ class O5RealtimeSession:
         self._privacy_was_on = False
         self._last_barge_flush = -10.0
         self._force_listen_next = False
+        self._reset_reply_on_next_text = False
+        self._turn_tool_called = False
         self._tool_tasks: set[asyncio.Task[Any]] = set()
         self._started_lock = threading.Lock()
 
@@ -417,6 +560,8 @@ class O5RealtimeSession:
             if self.is_running:
                 return self
             self._stop_event.clear()
+            self._external_stop = False
+            self._last_connect_exc = None
             self.outcome = None
             self.last_error = ""
             self.error_code = ""
@@ -425,9 +570,14 @@ class O5RealtimeSession:
             self.units_sent = 0
             self.frames_sent = 0
             self.reply_text = ""
+            self._reset_reply_on_next_text = False
+            self._turn_tool_called = False
             self.frame_log.clear()
             self.tools_executed.clear()
-            self.codec = O5ProtocolCodec(self._protocol_version_effective())
+            self.codec = O5ProtocolCodec(
+                self._protocol_version_effective(),
+                audio_output_format=self.audio_output_format,
+            )
             self._thread = threading.Thread(
                 target=self._thread_main, name="pinea-o5-realtime", daemon=True
             )
@@ -451,6 +601,7 @@ class O5RealtimeSession:
         return self.result
 
     def stop(self, reason: str = "user_stop", timeout: float = 3.0) -> None:
+        self._external_stop = True
         if not self.stop_reason:
             self.stop_reason = reason
         self._stop_event.set()
@@ -475,7 +626,11 @@ class O5RealtimeSession:
 
     def _get_audio(self) -> Any:
         if self._audio is None:
-            self._audio = DuplexAudioPipeline(self.cfg)
+            self._audio = DuplexAudioPipeline(
+                self.cfg,
+                audio_mgr=self.audio_mgr,
+                wake_listener=self.wake_listener,
+            )
         return self._audio
 
     def _check_budget(self) -> bool:
@@ -537,11 +692,12 @@ class O5RealtimeSession:
                         pass
             asyncio.run(self._async_main())
         except (Exception, asyncio.CancelledError) as exc:
-            logger.warning("o5 realtime session error: %s", exc)
+            safe_err = _redact_secret_text(exc, str(_ai_cfg(self.cfg).get("api_key", "") or ""))
+            logger.warning("o5 realtime session error: %s", safe_err)
             if not self.outcome:
                 self.outcome = "failed"
             if not self.last_error:
-                self.last_error = str(exc)
+                self.last_error = safe_err
             if not self.error_code:
                 self.error_code = getattr(exc, "code", "error")
             self._set_state("idle")
@@ -659,6 +815,8 @@ class O5RealtimeSession:
         task.add_done_callback(self._tool_tasks.discard)
 
     async def _handle_tool_call(self, ws: Any, ev: ToolCallEvent) -> None:
+        self._turn_tool_called = True
+        logger.info("o5 tool_call received: name=%s args=%s", ev.name, ev.arguments)
         try:
             res = await asyncio.wait_for(
                 asyncio.to_thread(self._execute_tool_sync, ev),
@@ -669,6 +827,7 @@ class O5RealtimeSession:
             res = {"ok": False, "error": "tool_timeout"}
         except Exception as exc:
             res = {"ok": False, "error": str(exc)}
+        logger.info("o5 tool_call result: name=%s ok=%s error=%s", ev.name, res.get("ok"), res.get("error", ""))
         self.tools_executed.append(
             {"tool_call_id": ev.tool_call_id, "name": ev.name, "arguments": ev.arguments, "result": res}
         )
@@ -691,7 +850,16 @@ class O5RealtimeSession:
                         recv_task = asyncio.ensure_future(ws_recv(ws))
                     except Exception as exc:
                         if not self.was_ready:
-                            self._mark_failure("connection_lost", str(exc))
+                            self._last_connect_exc = exc
+                            if (
+                                self._attempt_can_retry
+                                and not self._external_stop
+                                and _is_transient_ws_error(exc, "")
+                            ):
+                                safe_err = _redact_secret_text(exc, str(_ai_cfg(self.cfg).get("api_key", "") or ""))
+                                logger.warning("o5 realtime transient recv setup failure: %s; will retry", safe_err)
+                            else:
+                                self._mark_failure("connection_lost", str(exc))
                         self._request_async_stop("connection_closed")
                         return
                 stop_waiter = asyncio.ensure_future(self._async_stop.wait()) if self._async_stop else None
@@ -713,7 +881,16 @@ class O5RealtimeSession:
                     except Exception as exc:
                         recv_task = None
                         if not self.was_ready:
-                            self._mark_failure("handshake_failed", str(exc))
+                            self._last_connect_exc = exc
+                            if (
+                                self._attempt_can_retry
+                                and not self._external_stop
+                                and _is_transient_ws_error(exc, "")
+                            ):
+                                safe_err = _redact_secret_text(exc, str(_ai_cfg(self.cfg).get("api_key", "") or ""))
+                                logger.warning("o5 realtime transient handshake disconnect: %s; will retry", safe_err)
+                            else:
+                                self._mark_failure("handshake_failed", str(exc))
                         self._request_async_stop("connection_closed")
                         return
                     recv_task = None
@@ -759,12 +936,51 @@ class O5RealtimeSession:
         return self._stop_requested_async() or bool(self.stop_reason)
 
     def _mark_failure(self, code: str, message: str) -> None:
+        safe_msg = _redact_secret_text(message, str(_ai_cfg(self.cfg).get("api_key", "") or ""))
         self.outcome = "failed"
         self.error_code = code
-        self.last_error = message
+        self.last_error = safe_msg
         if self.store is not None:
             try:
-                self.store.update_voice(phase="error", error=message)
+                self.store.update_voice(phase="error", error=safe_msg)
+            except Exception:
+                pass
+
+    async def _run_committed_fallback_async(
+        self,
+        tool_name: str,
+        args: dict[str, Any],
+        reply_snapshot: str,
+    ) -> None:
+        def _exec() -> dict[str, Any]:
+            if self.tools is None:
+                return {"ok": False, "error": "tools_unavailable"}
+            try:
+                res = self.tools.execute(tool_name, args)
+                return res if isinstance(res, dict) else {"ok": bool(res)}
+            except Exception as exc:
+                return {"ok": False, "error": str(exc)}
+
+        try:
+            res = await asyncio.wait_for(asyncio.to_thread(_exec), timeout=TOOL_CALL_TIMEOUT_S)
+        except asyncio.TimeoutError:
+            logger.warning("o5 fallback action timeout after %.1fs: %s", TOOL_CALL_TIMEOUT_S, tool_name)
+            res = {"ok": False, "error": "tool_timeout"}
+        logger.info(
+            "o5 fallback local action (no native tool_call): tool=%s args=%s ok=%s error=%s reply=%r",
+            tool_name,
+            args,
+            res.get("ok"),
+            res.get("error", ""),
+            reply_snapshot,
+        )
+        self.tools_executed.append(
+            {"tool_call_id": "o5_fallback", "name": tool_name, "arguments": args, "result": res}
+        )
+        if self._on_tool_call is not None:
+            try:
+                ev = ToolCallEvent(tool_call_id="o5_fallback", name=tool_name, arguments=args)
+                self._on_tool_call(ev, res)
             except Exception:
                 pass
 
@@ -775,6 +991,7 @@ class O5RealtimeSession:
             self.was_ready = True
             if not ready_evt.is_set():
                 ready_evt.set()
+            logger.info("o5 realtime ready: session_id=%s url=%s", self.session_id, self.ws_url)
             self._set_state("listening")
             self._note_activity()
             return
@@ -784,6 +1001,12 @@ class O5RealtimeSession:
         if isinstance(ev, QueueDoneEvent):
             return
         if isinstance(ev, TextDeltaEvent):
+            if not ev.text:
+                return
+            if self._reset_reply_on_next_text:
+                self.reply_text = ""
+                self._reset_reply_on_next_text = False
+                self._turn_tool_called = False
             self.reply_text += ev.text
             if self.store is not None:
                 try:
@@ -798,6 +1021,19 @@ class O5RealtimeSession:
             self._note_activity()
             return
         if isinstance(ev, AudioDeltaEvent):
+            if self._reset_reply_on_next_text:
+                self.reply_text = ""
+                self._reset_reply_on_next_text = False
+                if self.store is not None:
+                    try:
+                        self.store.update_voice(reply="", phase="speaking")
+                    except Exception:
+                        pass
+                if self._on_reply is not None:
+                    try:
+                        self._on_reply("")
+                    except Exception:
+                        pass
             audio = self._get_audio()
             try:
                 audio.write_pcm_24k(ev.pcm16)
@@ -812,6 +1048,19 @@ class O5RealtimeSession:
             self._note_activity()
             return
         if isinstance(ev, ListenEvent):
+            if not self._turn_tool_called and self.tools is not None and self.reply_text:
+                reply_snapshot = self.reply_text
+                parsed = _parse_committed_device_action(reply_snapshot, self.cfg)
+                if parsed is not None:
+                    self._turn_tool_called = True
+                    tool_name, args = parsed
+                    fb_task = asyncio.create_task(
+                        self._run_committed_fallback_async(tool_name, args, reply_snapshot)
+                    )
+                    self._tool_tasks.add(fb_task)
+                    fb_task.add_done_callback(self._tool_tasks.discard)
+            self._reset_reply_on_next_text = True
+            self._turn_tool_called = False
             self._set_state("listening")
             if self.store is not None:
                 try:
@@ -826,6 +1075,7 @@ class O5RealtimeSession:
             return
         if isinstance(ev, StateEvent):
             if ev.state in ("listen", "listening"):
+                self._reset_reply_on_next_text = True
                 self._set_state("listening")
                 self._note_activity()
             elif ev.state in ("speak", "speaking"):
@@ -928,13 +1178,21 @@ class O5RealtimeSession:
             audio.flush_output()
         except Exception:
             pass
+        self.reply_text = ""
+        self._reset_reply_on_next_text = False
+        self._turn_tool_called = False
         self._set_state("listening")
         self._force_listen_next = True
         self._last_barge_flush = self._clock()
         self._note_activity()
         if self.store is not None:
             try:
-                self.store.update_voice(phase="listening")
+                self.store.update_voice(phase="listening", reply="")
+            except Exception:
+                pass
+        if self._on_reply is not None:
+            try:
+                self._on_reply("")
             except Exception:
                 pass
 
@@ -993,11 +1251,11 @@ class O5RealtimeSession:
                 self._request_async_stop("idle_timeout")
                 return
             try:
-                await asyncio.wait_for(self._async_stop.wait(), timeout=0.02)
+                await asyncio.wait_for(self._async_stop.wait(), timeout=0.08)
             except asyncio.TimeoutError:
                 pass
             except Exception:
-                await asyncio.sleep(0.02)
+                await asyncio.sleep(0.08)
 
     async def _async_main(self) -> None:
         self._loop = asyncio.get_running_loop()
@@ -1017,182 +1275,287 @@ class O5RealtimeSession:
             self.outcome = "failed"
             return
         budget_charged = True
-        try:
-            ws_url, headers, auth_label, pv = resolve_o5_ws_target(
-                self.cfg, device_signer=self.device_signer
-            )
-        except Exception as exc:
-            self._refund_budget()
-            self.outcome = "failed"
-            self.error_code = getattr(exc, "code", "unconfigured")
-            self.last_error = str(exc)
-            if self.store is not None:
-                try:
-                    self.store.update_voice(phase="error", error=str(exc))
-                except Exception:
-                    pass
-            return
-        self.ws_url = ws_url
-        self.auth_mode = auth_label
-        self.protocol_version = pv
-        self.codec = O5ProtocolCodec(pv)
-        ready_evt = asyncio.Event()
-        connect_started = self._clock()
-        ws = None
+        max_attempts = 1 + self._connect_retries
+        secret_key = str(_ai_cfg(self.cfg).get("api_key", "") or "")
+        tts_ref_wav = load_reference_wav_bytes(self.voice, base_dir=self.base_dir)
+        ws: Any = None
         receiver_task: asyncio.Task[Any] | None = None
         sender_task: asyncio.Task[Any] | None = None
         monitor_task: asyncio.Task[Any] | None = None
-        stream_ctx = open_o5_ws(
-            ws_url,
-            headers,
-            connect_fn=self._ws_connect,
-            timeout_s=self._connect_timeout_s,
-        )
         try:
-            ws = await stream_ctx.__aenter__()
-            self._ws = ws
-            init_msg = self.codec.build_session_init(
-                _default_system_prompt(self.cfg, self.store),
-                tools=self._available_tools(),
-                generate_audio=True,
-                voice=self.voice,
-                mode=self.mode,
-                omni_mode=self.omni_mode,
-                input_mode=self.input_mode,
-                protocol_version=pv,
-            )
-            await ws_send_json(ws, init_msg)
-            receiver_task = asyncio.create_task(self._receiver_loop(ws, ready_evt))
-            ready_wait = asyncio.create_task(ready_evt.wait())
-            stop_wait = asyncio.create_task(self._async_stop.wait())
-            try:
-                done_r, pending_r = await asyncio.wait(
-                    [ready_wait, stop_wait],
-                    timeout=self._connect_timeout_s,
-                    return_when=asyncio.FIRST_COMPLETED,
-                )
-            finally:
-                for w in (ready_wait, stop_wait):
-                    if not w.done():
-                        w.cancel()
-            if ready_wait not in done_r:
-                if stop_wait in done_r:
-                    if self.outcome == "failed":
-                        return
-                    if not self.was_ready:
-                        self._mark_failure("handshake_failed", self.last_error or "建连握手失败")
-                        self.outcome = "failed"
-                    return
-                self._mark_failure("handshake_timeout", "等待 session.created 超时")
-                self.outcome = "failed"
-                self._request_async_stop("handshake_timeout")
-                return
-            if self.outcome == "failed" or self._stop_requested_async():
-                if not self.outcome:
-                    self.outcome = "failed"
-                return
-            self.latency_ms = round((self._clock() - connect_started) * 1000.0, 1)
-            audio = self._get_audio()
-            open_fn = getattr(audio, "open", None) or getattr(audio, "start", None)
-            if callable(open_fn):
+            for attempt in range(max_attempts):
+                self._last_connect_exc = None
+                self._attempt_can_retry = (attempt + 1 < max_attempts)
                 try:
-                    await asyncio.to_thread(open_fn)
+                    ws_url, headers, auth_label, pv = resolve_o5_ws_target(
+                        self.cfg, device_signer=self.device_signer
+                    )
                 except Exception as exc:
-                    logger.debug("duplex audio open failed: %s", exc)
-            self._ready_ts = self._clock()
-            self._last_activity_ts = self._ready_ts
-            self._privacy_was_on = self._privacy_snapshot()
-            self._set_state("listening")
-            if self.store is not None:
+                    safe_err = _redact_secret_text(exc, secret_key)
+                    self.outcome = "failed"
+                    self.error_code = getattr(exc, "code", "unconfigured")
+                    self.last_error = safe_err
+                    if self.store is not None:
+                        try:
+                            self.store.update_voice(phase="error", error=safe_err)
+                        except Exception:
+                            pass
+                    return
+                self.ws_url = ws_url
+                self.auth_mode = auth_label
+                self.protocol_version = pv
+                self.codec = O5ProtocolCodec(
+                    pv, audio_output_format=self.audio_output_format
+                )
+                ready_evt = asyncio.Event()
+                connect_started = self._clock()
+                ws = None
+                receiver_task = None
+                sender_task = None
+                monitor_task = None
+                stream_ctx = open_o5_ws(
+                    ws_url,
+                    headers,
+                    connect_fn=self._ws_connect,
+                    timeout_s=self._connect_timeout_s,
+                )
+                retry_next = False
                 try:
-                    self.store.update_voice(open=True, phase="listening")
-                except Exception:
-                    pass
-            sender_task = asyncio.create_task(self._sender_loop(ws))
-            monitor_task = asyncio.create_task(self._monitor_loop())
-            stop_task = asyncio.create_task(self._async_stop.wait())
-            tasks: list[asyncio.Task[Any]] = [t for t in (receiver_task, sender_task, monitor_task, stop_task) if t is not None]
-            done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
-            if receiver_task in done and receiver_task.exception() is not None:
-                exc = receiver_task.exception()
-                if not self.was_ready:
-                    self._mark_failure("connection_failed", str(exc))
-                if not self.stop_reason:
-                    self.stop_reason = "connection_closed"
-            elif receiver_task in done and not self.stop_reason:
-                # receiver returned normally: error/closed/stop
-                pass
-            if not self.stop_reason:
-                if self.outcome == "privacy":
-                    self.stop_reason = "privacy"
-                elif monitor_task in done:
-                    self.stop_reason = self.stop_reason or "closed"
-                else:
-                    self.stop_reason = "closed"
-            for task in pending:
-                task.cancel()
-            if pending:
-                try:
-                    await asyncio.wait_for(asyncio.gather(*pending, return_exceptions=True), timeout=1.0)
-                except Exception:
-                    pass
-        except Exception as exc:
-            logger.warning("o5 realtime connect/session failed: %s", exc)
-            if not self.outcome:
-                self.outcome = "failed"
-            if not self.error_code:
-                self.error_code = getattr(exc, "code", "connect_failed")
-            if not self.last_error:
-                self.last_error = str(exc)
-            if self.store is not None:
-                try:
-                    self.store.update_voice(phase="error", error=str(exc))
-                except Exception:
-                    pass
+                    ws = await stream_ctx.__aenter__()
+                    self._ws = ws
+                    init_msg = self.codec.build_session_init(
+                        _default_system_prompt(self.cfg, self.store),
+                        tools=self._available_tools(),
+                        generate_audio=True,
+                        voice=self.voice,
+                        tts_prompt_audio_wav=tts_ref_wav,
+                        mode=self.mode,
+                        omni_mode=self.omni_mode,
+                        input_mode=self.input_mode,
+                        protocol_version=pv,
+                    )
+                    await ws_send_json(ws, init_msg)
+                    receiver_task = asyncio.create_task(self._receiver_loop(ws, ready_evt))
+                    ready_wait = asyncio.create_task(ready_evt.wait())
+                    stop_wait = asyncio.create_task(self._async_stop.wait())
+                    try:
+                        done_r, _pending_r = await asyncio.wait(
+                            [ready_wait, stop_wait],
+                            timeout=self._connect_timeout_s,
+                            return_when=asyncio.FIRST_COMPLETED,
+                        )
+                    finally:
+                        for w in (ready_wait, stop_wait):
+                            if not w.done():
+                                w.cancel()
+                    if ready_wait not in done_r:
+                        if stop_wait in done_r:
+                            if (
+                                not self._external_stop
+                                and not self.was_ready
+                                and attempt + 1 < max_attempts
+                                and _is_transient_ws_error(self._last_connect_exc, self.error_code)
+                            ):
+                                retry_next = True
+                            elif self.outcome == "failed":
+                                return
+                            elif not self.was_ready:
+                                self._mark_failure("handshake_failed", self.last_error or "建连握手失败")
+                                self.outcome = "failed"
+                                return
+                            else:
+                                return
+                        else:
+                            if not self._external_stop and attempt + 1 < max_attempts:
+                                logger.warning(
+                                    "o5 realtime handshake timeout (attempt %d/%d); retrying once",
+                                    attempt + 1,
+                                    max_attempts,
+                                )
+                                retry_next = True
+                            else:
+                                self._mark_failure("handshake_timeout", "等待 session.created 超时")
+                                self.outcome = "failed"
+                                self._request_async_stop("handshake_timeout")
+                                return
+                    if not retry_next:
+                        self._attempt_can_retry = False
+                        if self.outcome == "failed" or self._stop_requested_async():
+                            if not self.outcome:
+                                self.outcome = "failed"
+                            return
+                        self.latency_ms = round((self._clock() - connect_started) * 1000.0, 1)
+                        audio = self._get_audio()
+                        open_fn = getattr(audio, "open", None) or getattr(audio, "start", None)
+                        if callable(open_fn):
+                            try:
+                                await asyncio.to_thread(open_fn)
+                            except Exception as exc:
+                                logger.debug("duplex audio open failed: %s", exc)
+                        if self.store is not None and getattr(audio, "on_mic_level", None) is None:
+                            mic_state = {"ts": 0.0, "db": -999.0}
+
+                            def _push_mic_db(db: float) -> None:
+                                now_m = time.monotonic()
+                                rounded = round(float(db), 1)
+                                if (now_m - mic_state["ts"]) < 0.15 and abs(rounded - mic_state["db"]) < 3.0:
+                                    return
+                                mic_state["ts"] = now_m
+                                mic_state["db"] = rounded
+                                try:
+                                    self.store.update_voice(mic_db=rounded)
+                                except Exception:
+                                    pass
+                            try:
+                                audio.on_mic_level = _push_mic_db
+                            except Exception:
+                                pass
+                        self._ready_ts = self._clock()
+                        self._last_activity_ts = self._ready_ts
+                        self._privacy_was_on = self._privacy_snapshot()
+                        self._set_state("listening")
+                        if self.store is not None:
+                            try:
+                                self.store.update_voice(open=True, phase="listening")
+                            except Exception:
+                                pass
+                        sender_task = asyncio.create_task(self._sender_loop(ws))
+                        monitor_task = asyncio.create_task(self._monitor_loop())
+                        stop_task = asyncio.create_task(self._async_stop.wait())
+                        tasks: list[asyncio.Task[Any]] = [
+                            t for t in (receiver_task, sender_task, monitor_task, stop_task) if t is not None
+                        ]
+                        done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+                        if receiver_task in done and receiver_task.exception() is not None:
+                            exc = receiver_task.exception()
+                            logger.warning("o5 realtime receiver crashed: %s", exc)
+                            if not self.was_ready:
+                                self._mark_failure("connection_failed", str(exc))
+                            if not self.stop_reason:
+                                self.stop_reason = "connection_closed"
+                        if not self.stop_reason:
+                            if self.outcome == "privacy":
+                                self.stop_reason = "privacy"
+                            elif monitor_task in done:
+                                self.stop_reason = self.stop_reason or "closed"
+                            else:
+                                self.stop_reason = "closed"
+                        logger.info(
+                            "o5 realtime session ended: outcome=%s stop_reason=%s units=%d frames=%d tools=%d err=%s",
+                            self.outcome,
+                            self.stop_reason,
+                            self.units_sent,
+                            self.frames_sent,
+                            len(self.tools_executed),
+                            self.last_error,
+                        )
+                        for task in pending:
+                            task.cancel()
+                        if pending:
+                            try:
+                                await asyncio.wait_for(asyncio.gather(*pending, return_exceptions=True), timeout=1.0)
+                            except Exception:
+                                pass
+                        return
+                except Exception as exc:
+                    safe_err = _redact_secret_text(exc, secret_key)
+                    if (
+                        not self._external_stop
+                        and not self.was_ready
+                        and attempt + 1 < max_attempts
+                        and _is_transient_ws_error(exc, getattr(exc, "code", ""))
+                    ):
+                        logger.warning(
+                            "o5 realtime transient connect failure (attempt %d/%d): %s; retrying once",
+                            attempt + 1,
+                            max_attempts,
+                            safe_err,
+                        )
+                        retry_next = True
+                    else:
+                        logger.warning("o5 realtime connect/session failed: %s", safe_err)
+                        if not self.outcome:
+                            self.outcome = "failed"
+                        if not self.error_code:
+                            self.error_code = getattr(exc, "code", "connect_failed")
+                        if not self.last_error:
+                            self.last_error = safe_err
+                        if self.store is not None:
+                            try:
+                                self.store.update_voice(phase="error", error=safe_err)
+                            except Exception:
+                                pass
+                        return
+                finally:
+                    # Best-effort graceful session.close before closing socket.
+                    if ws is not None and self.was_ready:
+                        try:
+                            close_reason = self.stop_reason or ("idle_timeout" if self.outcome == "idle" else "user_stop")
+                            if close_reason == "max_session_s":
+                                close_reason = "max_session"
+                            await asyncio.wait_for(
+                                ws_send_json(ws, self.codec.build_session_close(close_reason)), timeout=0.8
+                            )
+                        except Exception:
+                            pass
+                    if ws is not None:
+                        try:
+                            await asyncio.wait_for(
+                                stream_ctx.__aexit__(None, None, None), timeout=1.0
+                            )
+                        except Exception:
+                            pass
+                        try:
+                            await ws_close_quietly(ws, timeout_s=1.0)
+                        except Exception:
+                            pass
+                    self._ws = None
+                    for task in list(self._tool_tasks):
+                        if not task.done():
+                            task.cancel()
+                    for task in list(self._tool_tasks):
+                        try:
+                            await task
+                        except BaseException:
+                            pass
+                    self._tool_tasks.clear()
+                    for task in (receiver_task, sender_task, monitor_task):
+                        if task is not None and not task.done():
+                            task.cancel()
+                    for task in (receiver_task, sender_task, monitor_task):
+                        if task is not None:
+                            try:
+                                await task
+                            except BaseException:
+                                pass
+                    receiver_task = None
+                    sender_task = None
+                    monitor_task = None
+                    ws = None
+                if retry_next:
+                    self.outcome = None
+                    self.error_code = ""
+                    self.last_error = ""
+                    self.stop_reason = ""
+                    self._stop_event.clear()
+                    self._async_stop.clear()
+                    if self.store is not None:
+                        try:
+                            self.store.update_voice(
+                                open=True,
+                                phase="connecting",
+                                reply="连接较慢，正在重试...",
+                            )
+                        except Exception:
+                            pass
+                    await self._interruptible_sleep(0.15)
+                    if self._external_stop or self._stop_event.is_set():
+                        self.outcome = "cancelled"
+                        return
+                    continue
         finally:
-            # Best-effort graceful session.close before closing socket.
-            if ws is not None and self.was_ready:
-                try:
-                    close_reason = self.stop_reason or ("idle_timeout" if self.outcome == "idle" else "user_stop")
-                    if close_reason == "max_session_s":
-                        close_reason = "max_session"
-                    await asyncio.wait_for(
-                        ws_send_json(ws, self.codec.build_session_close(close_reason)), timeout=0.8
-                    )
-                except Exception:
-                    pass
-            if ws is not None:
-                try:
-                    await asyncio.wait_for(
-                        stream_ctx.__aexit__(None, None, None), timeout=1.0
-                    )
-                except Exception:
-                    pass
-                try:
-                    await ws_close_quietly(ws, timeout_s=1.0)
-                except Exception:
-                    pass
             if budget_charged and not self.was_ready:
                 self._refund_budget()
-            self._ws = None
-            for task in list(self._tool_tasks):
-                if not task.done():
-                    task.cancel()
-            for task in list(self._tool_tasks):
-                try:
-                    await task
-                except BaseException:
-                    pass
-            self._tool_tasks.clear()
-            for task in (receiver_task, sender_task, monitor_task):
-                if task is not None and not task.done():
-                    task.cancel()
-            for task in (receiver_task, sender_task, monitor_task):
-                if task is not None:
-                    try:
-                        await task
-                    except BaseException:
-                        pass
             if self._audio is not None:
                 try:
                     self._audio.flush_output()
@@ -1214,7 +1577,7 @@ class O5RealtimeSession:
                     }.get(self.stop_reason, "completed")
                 else:
                     self.outcome = "failed"
-            if self.store is not None:
+            if self.store is not None and self.outcome != "failed":
                 try:
                     self.store.update_voice(open=False, phase="idle", mic_db=-60.0)
                 except Exception:
@@ -1337,7 +1700,10 @@ class O5OneShotVisionClient:
             omni_mode=omni_mode,
             protocol_version=self.protocol_version,
         )
-        codec = O5ProtocolCodec(pv)
+        codec = O5ProtocolCodec(
+            pv,
+            audio_output_format=normalize_audio_output_format(rt.get("audio_output_format", "auto")),
+        )
         ctx_text = (
             f"\n当前家居状态上下文: {json.dumps(context, ensure_ascii=False)}" if context else ""
         )
@@ -1358,16 +1724,19 @@ class O5OneShotVisionClient:
             ws_url,
             headers,
             connect_fn=self._connect_fn,
-            timeout_s=min(15.0, total_timeout),
+            timeout_s=min(8.0, total_timeout),
         )
         ws = None
         try:
-            ws = await asyncio.wait_for(stream_ctx.__aenter__(), timeout=min(15.0, total_timeout))
+            ws = await asyncio.wait_for(stream_ctx.__aenter__(), timeout=min(8.0, total_timeout))
+            voice_spec = str(rt.get("voice", DEFAULT_VOICE) or DEFAULT_VOICE)
+            tts_ref_wav = load_reference_wav_bytes(voice_spec) if generate_audio else None
             init_msg = codec.build_session_init(
                 combined_system,
                 tools=None,
                 generate_audio=bool(generate_audio),
-                voice=str(rt.get("voice", "builtin:ref_minicpm_signature_fix.wav") or ""),
+                voice=voice_spec,
+                tts_prompt_audio_wav=tts_ref_wav,
                 mode="full_duplex",
                 omni_mode=omni_mode,
                 input_mode="full_duplex",
@@ -1460,9 +1829,9 @@ class O5OneShotVisionClient:
                 if isinstance(ev, DoneEvent):
                     raw_ev = getattr(ev, "raw", {}) or {}
                     done_text = str(raw_ev.get("text") or "") if isinstance(raw_ev, dict) else ""
-                    if done_text.strip():
-                        # llama.cpp-omni emits one response.done per 1s input unit; a
-                        # text-bearing done only ends that unit's chunk, not the turn.
+                    if done_text.strip() or (not text_parts and unit_index < 3):
+                        # llama.cpp-omni emits one response.done per 1s input unit; skip
+                        # text-bearing chunk ends and early empty unit acks before reply starts.
                         continue
                     break
                 if isinstance(ev, ClosedEvent):

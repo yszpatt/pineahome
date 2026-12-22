@@ -358,7 +358,7 @@ def _is_unauthorized_error(exc: Exception) -> bool:
 
 def probe_o5_realtime(
     realtime_url: str = "",
-    model: str = "MiniCPM-o-5.0",
+    model: str = "MiniCPM-o-5.5",
     api_key: str = "",
     auth_mode: str = "",
     device_signer: Any = None,
@@ -380,7 +380,7 @@ def probe_o5_realtime(
     key = str(api_key or "").strip()
     url_in = str(realtime_url or "").strip()
     base_in = str(api_base or "").strip()
-    model_id = str(model or "MiniCPM-o-5.0").strip()
+    model_id = str(model or "MiniCPM-o-5.5").strip()
     pv = normalize_protocol_version(protocol_version, "5")
     if pv == "auto":
         pv = "5"
@@ -558,8 +558,8 @@ def probe_o5_realtime(
                         done_text = (
                             str(raw_ev.get("text") or "") if isinstance(raw_ev, dict) else ""
                         )
-                        if done_text.strip():
-                            # Per-unit chunk completion; final done carries empty text.
+                        if done_text.strip() or (not text_parts and unit_index < 3):
+                            # Per-unit chunk completion or early empty ack before reply starts.
                             continue
                         break
                     elif name == "ClosedEvent":

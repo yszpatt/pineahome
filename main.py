@@ -227,13 +227,14 @@ class PineaHomeController:
         )
         self._restore_arming_state()
 
-        self.tts = TTSRouter(cfg, self.ha, self.audio, self.store, self.bus)
+        self.tts = TTSRouter(cfg, self.ha, self.audio, self.store, self.bus, base_dir=self.base_dir)
         self.dispatcher = AlertDispatcher(
             self.store,
             event_store=self.event_store,
             tts_router=self.tts,
             ha_client=self.ha,
             cfg_getter=lambda: self.cfg,
+            async_tts=True,
         )
         self.bus.subscribe("device.privacy_changed", self._on_privacy_changed)
         self.bus.subscribe("scene.triggered", self._on_scene_triggered_arming)
@@ -330,7 +331,13 @@ class PineaHomeController:
             if mode in VALID_ARMING_MODES:
                 self.set_arming_mode(mode, source=source)
 
-    def set_arming_mode(self, mode: str, source: str = "manual") -> str:
+    def set_arming_mode(
+        self,
+        mode: str,
+        source: str = "manual",
+        *,
+        announce: bool | None = None,
+    ) -> str:
         """Validate and hot-switch vision arming mode (home / away / night)."""
         normalized = str(mode or "").strip().lower()
         if normalized not in VALID_ARMING_MODES:
@@ -362,6 +369,8 @@ class PineaHomeController:
             auto_leave_paused_reason=rule_st["auto_leave_paused_reason"],
             post_leave_guard_remaining_s=rule_st["post_leave_guard_remaining_s"],
         )
+        if not rule_st.get("pre_off_warned") and getattr(self, "vision", None) is not None:
+            self.vision.clear_stale_warning_summary(reason=f"arming_mode:{normalized}")
         if normalized != prev_mode:
             try:
                 self.event_store.set_runtime_state(
@@ -371,6 +380,39 @@ class PineaHomeController:
                 )
             except Exception as exc:
                 logger.warning("Failed persisting arming_mode=%s: %s", normalized, exc)
+            should_announce = (
+                announce is True
+                or (
+                    announce is None
+                    and self._services_started
+                    and source not in ("startup", "config_reload")
+                    and not str(source or "").startswith("vision:")
+                )
+            )
+            if should_announce and self.tts is not None:
+                if prev_mode == "home" and normalized in ("away", "night"):
+                    pid, prompt_txt = "mode_guard_on", "已开启守护模式"
+                elif prev_mode in ("away", "night") and normalized == "home":
+                    pid, prompt_txt = "mode_guard_off", "已关闭守护模式"
+                else:
+                    pid, prompt_txt = "", ""
+                if pid:
+                    def _speak_mode_change(p: str = pid, t: str = prompt_txt) -> None:
+                        try:
+                            self.tts.speak(t, priority="normal", prompt_id=p)
+                        except TypeError:
+                            self.tts.speak(t, priority="normal")
+                        except Exception as exc:
+                            logger.debug("Arming mode prompt failed: %s", exc)
+
+                    if announce is True and not self._services_started:
+                        _speak_mode_change()
+                    else:
+                        threading.Thread(
+                            target=_speak_mode_change,
+                            name="pinea-mode-prompt",
+                            daemon=True,
+                        ).start()
         self.bus.publish("vision.arming_changed", {"arming_mode": normalized, "source": source})
         return normalized
 
@@ -379,6 +421,8 @@ class PineaHomeController:
         sid = str(scene_id or "").strip()
         if not str(source or "").strip().lower().startswith("vision:") and sid != "scene.leave_home":
             self.rules.record_activity()
+            if getattr(self, "vision", None) is not None:
+                self.vision.clear_stale_warning_summary(reason="activity")
         prev_toast = self.store.snapshot().get("active_toast")
         prev_toast_id = prev_toast.get("id") if isinstance(prev_toast, dict) else None
         res = self.tools.execute("ha_trigger_scene", {"scene_id": sid, "source": source})
@@ -416,7 +460,15 @@ class PineaHomeController:
         return res
 
     def close(self) -> None:
-        """Gracefully release event store resources on shutdown."""
+        """Gracefully release async TTS workers and event store resources on shutdown."""
+        try:
+            self.dispatcher.close(timeout=2.0)
+        except Exception:
+            pass
+        try:
+            self.vision._tts_worker.stop(timeout=2.0)
+        except Exception:
+            pass
         try:
             self.event_store.close()
         except Exception:
@@ -603,6 +655,8 @@ class PineaHomeController:
         self.store.set_screen_awake(True)
         self.last_interaction_ts = pytime.monotonic()
         self.rules.record_activity(self.last_interaction_ts)
+        if getattr(self, "vision", None) is not None:
+            self.vision.clear_stale_warning_summary(reason="activity")
         mode = "realtime" if self._realtime_enabled() else "legacy"
         self.store.update_voice(
             open=True,
@@ -637,7 +691,9 @@ class PineaHomeController:
             vision_pipeline=self.vision,
             wake_listener=self.wake_listener,
             vlm_client=self.vlm,
+            audio_mgr=self.audio,
             manage_wake=False,
+            base_dir=self.base_dir,
             on_state=self._on_realtime_state,
         )
 
@@ -694,10 +750,14 @@ class PineaHomeController:
             if not outcome:
                 outcome = "completed" if was_ready else "failed"
             if outcome == "failed":
+                if self._voice_cancel.is_set():
+                    self.store.update_voice(open=False, phase="idle", error="")
+                    return "cancelled"
                 err = str(getattr(session, "last_error", "") or "实时对话连接失败")
                 logger.info("o5 realtime unavailable (%s); fallback_to_legacy=%s", err, fallback)
                 if fallback:
                     self.store.update_voice(
+                        open=True,
                         phase="listening",
                         mode="legacy",
                         degraded=True,
@@ -707,7 +767,7 @@ class PineaHomeController:
                     )
                     return "fallback"
                 self.realtime_state = "idle"
-                self.store.update_voice(phase="error", error=err)
+                self.store.update_voice(open=True, phase="error", error=err)
                 return "failed"
             if outcome in ("privacy", "cancelled"):
                 self.store.update_voice(open=False, phase="idle", error="")
@@ -716,8 +776,12 @@ class PineaHomeController:
             return outcome
         except Exception as exc:
             logger.warning("o5 realtime session error: %s", exc)
+            if self._voice_cancel.is_set():
+                self.store.update_voice(open=False, phase="idle", error="")
+                return "cancelled"
             if fallback:
                 self.store.update_voice(
+                    open=True,
                     phase="listening",
                     mode="legacy",
                     degraded=True,
@@ -726,7 +790,7 @@ class PineaHomeController:
                     status="degraded",
                 )
                 return "fallback"
-            self.store.update_voice(phase="error", error=f"实时对话失败: {exc}")
+            self.store.update_voice(open=True, phase="error", error=f"实时对话失败: {exc}")
             return "failed"
         finally:
             with self._realtime_lock:
@@ -740,13 +804,19 @@ class PineaHomeController:
                 branch = self._run_o5_realtime_branch()
                 if branch != "fallback":
                     return
+                if self._voice_cancel.is_set():
+                    return
                 self.store.update_voice(
+                    open=True,
                     phase="listening", mode="legacy", degraded=True, error="",
                     transcript="", reply="实时对话不可用，已切换本地语音",
                 )
-            self.store.update_voice(mode="legacy", phase="listening", error="")
+            else:
+                self.store.update_voice(
+                    mode="legacy", phase="listening", degraded=False, status="", error=""
+                )
             self.audio.play_tone("start")
-            pytime.sleep(0.06)
+            pytime.sleep(0.15)
             pcm = self.audio.record_utterance(
                 on_level=lambda db: self.store.update_voice(mic_db=round(db, 1)),
                 cancel_event=self._voice_cancel,
@@ -754,22 +824,23 @@ class PineaHomeController:
             if self._voice_cancel.is_set():
                 return
             if not pcm or len(pcm) < 6400:
-                self.store.update_voice(phase="error", error="未检测到有效语音输入")
+                self.store.update_voice(open=True, phase="error", error="未检测到有效语音，请靠近麦克风重试")
                 return
 
-            self.store.update_voice(phase="recognizing")
+            self.store.update_voice(open=True, phase="recognizing")
             transcript = self.asr.transcribe_pcm(pcm)
             if not transcript:
-                self.store.update_voice(phase="error", error="未能识别出有效内容")
+                self.store.update_voice(open=True, phase="error", error="未能听清您说的内容，请再说一次")
                 return
 
-            self.store.update_voice(phase="thinking", transcript=transcript)
+            self.store.update_voice(open=True, phase="thinking", transcript=transcript)
             result = self.agent.handle_text(transcript)
-            self.store.update_voice(phase="speaking", reply=result.reply)
+            self.store.update_voice(open=True, phase="speaking", reply=result.reply)
             self.tts.speak(result.reply, priority="normal")
         except Exception as exc:
             logger.warning("Voice flow error: %s", exc)
-            self.store.update_voice(phase="error", error=f"语音处理失败: {exc}")
+            if not self._voice_cancel.is_set():
+                self.store.update_voice(open=True, phase="error", error=f"语音处理失败: {exc}")
         finally:
             if not self.store.snapshot()["privacy_mode"]:
                 self.wake_listener.resume()
@@ -803,6 +874,8 @@ class PineaHomeController:
             "lock_action",
         ):
             self.rules.record_activity(self.last_interaction_ts)
+            if getattr(self, "vision", None) is not None:
+                self.vision.clear_stale_warning_summary(reason="activity")
         if action == "wake":
             self.store.set_screen_awake(True)
             return

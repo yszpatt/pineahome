@@ -33,6 +33,15 @@ voice:
   speaker_entity: "media_player.living_room_speaker"
   tts_service: "tts.cloud_say"
   prefer_ha_speaker_for_alerts: true
+  local_speaker_enabled: true
+  local_speaker_gain: 45         # 保守安全默认 (0~90)，播放前先设增益再解静音 DAC MUTE
+  guard_prompt_mode: "static_wav" # "off" | "static_wav" | "voxcpm2" | "ha_speaker"
+  tts_ref_audio: "builtin:zh-female-calm.wav" # VoxCPM2 统一固定参考音色（"none" 可关闭）
+  voxcpm_dynamic_fallback: true
+  audio_assets_dir: "assets/audio"
+  duplex:
+    hwref_route: 3               # 与官方 o5_harness_rs 实跑一致 (0~4)
+    hwref_play_rate: 48000       # o5-hwref-capture 内部 24kHz->48kHz 重采样
   record_max_s: 6.0
   silence_stop_s: 1.2
   silence_threshold_db: -42.0
@@ -42,7 +51,7 @@ ai:
   api_base: "https://api.modelbest.cn/v1"
   realtime_url: "wss://api.modelbest.cn/v1/realtime"
   api_key: ""                    # 留空自动使用板载 modelbest_devsig；填个人 Key 切换 Bearer
-  model: "MiniCPM-o-5.0"
+  model: "MiniCPM-o-5.5"
   fallback_http_model: "MiniCPM-V-4.7-35B-A3B" # HTTP 回退模型（绝不复用 realtime 模型）；留空则优雅降级
   timeout_s: 12.0
   daily_vlm_budget: 100
@@ -60,7 +69,8 @@ ai:
     omni_mode: "video"           # "video" (听+看+说) | "audio" (仅听+说)
     input_mode: "fc_duplex"      # "fc_duplex" (支持 HA 工具调用) | "full_duplex"
     protocol_version: "5"        # "5" | "4" | "3" | "auto"
-    voice: "builtin:ref_minicpm_signature_fix.wav"
+    audio_output_format: "auto"  # "auto" | "f32le" | "pcm16"
+    voice: "builtin:zh-female-calm.wav"
     echo_mode: "auto"            # "auto" | "hwref" | "axfixed" | "subband" | "gate" | "half_duplex" | "off"
     input_volume: 1.0            # 0.0 ~ 1.0 麦克风软件增益
     output_volume: 0.65          # 0.0 ~ 1.0 扬声器增益（保守默认防啸叫）
@@ -149,7 +159,8 @@ vision:
       pause_in_night: true         # night 模式下暂停自动离家
       pause_in_quiet_hours: true   # 静音时段内暂停自动离家
       scene_id: "scene.leave_home"
-      speech: ""                   # 默认空，空房不播报，仅用屏幕/时间线记录
+      speech: "已进入离家守护模式"
+      warn_speech: "客厅无人，即将进入离家守护模式"
     pet_on_sofa:
       enabled: true
       name: "宠物劝阻"

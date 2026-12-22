@@ -163,14 +163,16 @@ class O5ConfigTests(unittest.TestCase):
         cfg = load_config(APP_DIR, picoclaw_dir=None, modelbest_dir=None, include_local=False)
         ai = cfg["ai"]
         self.assertEqual(ai["protocol"], "o5_realtime")
-        self.assertEqual(ai["model"], "MiniCPM-o-5.0")
+        self.assertEqual(ai["model"], "MiniCPM-o-5.5")
         self.assertEqual(ai["realtime_url"], "wss://api.modelbest.cn/v1/realtime")
         rt = ai["realtime"]
         self.assertTrue(rt["enabled"])
         self.assertEqual(rt["mode"], "full_duplex")
         self.assertEqual(rt["omni_mode"], "video")
         self.assertEqual(rt["protocol_version"], "5")
-        self.assertEqual(rt["voice"], "builtin:ref_minicpm_signature_fix.wav")
+        self.assertEqual(rt["audio_output_format"], "auto")
+        self.assertEqual(rt["voice"], "builtin:zh-female-calm.wav")
+        self.assertEqual(cfg["voice"]["tts_ref_audio"], "builtin:zh-female-calm.wav")
         self.assertEqual(rt["echo_mode"], "auto")
         self.assertEqual(rt["output_volume"], 0.65)
         self.assertFalse(rt["mic_gate_while_playing"])
@@ -303,7 +305,7 @@ class O5VisionClientTests(unittest.TestCase):
             base64.b64decode(input_msg["video_frames"][0]),
             b"\xff\xd8frame-bytes\xff\xd9",
         )
-        self.assertEqual(len(base64.b64decode(input_msg["audio"])), 32000)
+        self.assertEqual(len(base64.b64decode(input_msg["audio"])), 64000)
         closes = ws.of_type("session.close")
         self.assertEqual(len(closes), 1)
         self.assertEqual(closes[0]["reason"], "vision_done")
@@ -590,7 +592,7 @@ class O5WebAdminTests(unittest.TestCase):
                 self.assertEqual(st_status, 200)
                 status_json = json.loads(raw_status.decode("utf-8"))
                 self.assertEqual(status_json["ai"]["protocol"], "o5_realtime")
-                self.assertEqual(status_json["ai"]["model"], "MiniCPM-o-5.0")
+                self.assertEqual(status_json["ai"]["model"], "MiniCPM-o-5.5")
                 self.assertEqual(
                     status_json["ai"]["realtime_url"],
                     "wss://api.modelbest.cn/v1/realtime",
@@ -640,7 +642,7 @@ class O5WebAdminTests(unittest.TestCase):
                 self.assertEqual(st_js, 200)
                 js_text = js_raw.decode("utf-8")
                 for token in (
-                    "MiniCPM-o-5.0",
+                    "MiniCPM-o-5.5",
                     "o5_realtime",
                     "chat_completions",
                     "ai-protocol",
@@ -648,6 +650,7 @@ class O5WebAdminTests(unittest.TestCase):
                     "ai-rt-enabled",
                     "ai-rt-omni-mode",
                     "ai-rt-proto-ver",
+                    "ai-rt-audio-fmt",
                     "ai-rt-echo-mode",
                     "ai-rt-output-vol",
                     "ai-rt-mic-gate",
@@ -656,6 +659,16 @@ class O5WebAdminTests(unittest.TestCase):
                     "ai-rt-enable-video",
                     "ai-rt-jpeg-quality",
                     "ai-rt-fallback",
+                    "v-local-speaker",
+                    "v-speaker-gain",
+                    "v-guard-prompt-mode",
+                    "v-tts-ref-audio",
+                    "v-voxcpm-fallback",
+                    "v-audio-assets-dir",
+                    "v-duplex-route",
+                    "v-duplex-play-rate",
+                    "tts-test-static",
+                    "tts-test-voxcpm-probe",
                     "测试 o5 握手",
                     "测试视觉输入",
                     "probe_vision",
@@ -671,10 +684,17 @@ class O5WebAdminTests(unittest.TestCase):
             (APP_DIR / "voice" / "duplex_audio.py").read_text(encoding="utf-8")
             + "\n"
             + (APP_DIR / "voice" / "o5_realtime_session.py").read_text(encoding="utf-8")
+            + "\n"
+            + (APP_DIR / "voice" / "audio_mgr.py").read_text(encoding="utf-8")
         )
         self.assertNotIn("audio.Player", source)
         self.assertNotIn("Player(", source)
-        for path in ("core/o5_protocol.py", "voice/o5_realtime_session.py", "vision/vlm_client.py"):
+        for path in (
+            "core/o5_protocol.py",
+            "voice/o5_realtime_session.py",
+            "vision/vlm_client.py",
+            "voice/voxcpm_client.py",
+        ):
             text = (APP_DIR / path).read_text(encoding="utf-8")
             self.assertNotIn(".save(", text)
             self.assertNotIn("write_bytes", text)

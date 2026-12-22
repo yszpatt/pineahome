@@ -30,6 +30,8 @@ from core.o5_protocol import (
     UNIT_BYTES_16K_PCM16,
     OUTPUT_SAMPLE_RATE,
     pad_audio_unit_16k,
+    resample_pcm16,
+    upsample_2x_pcm16,
 )
 from voice.audio_mgr import compute_rms_db
 
@@ -37,7 +39,40 @@ logger = logging.getLogger(__name__)
 
 HWREF_CAPTURE_PATH_DEFAULT = "/maixapp/modelbest/current/apps/map_omni_cam2/o5-hwref-capture"
 ALSA_PLAY_DEVICE = "plughw:0,1"
+DEFAULT_HWREF_ROUTE = 3
+DEFAULT_HWREF_PLAY_RATE = 48000
 UNIT_BYTES_16K = UNIT_BYTES_16K_PCM16
+HWREF_FRAME_PLAY = 0x50  # b'P': play 24kHz mono S16_LE PCM frame
+HWREF_FRAME_FLUSH = 0x46  # b'F': flush queued playback buffer
+HWREF_FLUSH_FRAME = struct.pack("<BI", HWREF_FRAME_FLUSH, 0)
+HWREF_MAX_FRAME_PAYLOAD = 0xFFFA  # even length <= 0xFFFB (65531B) accepted by o5-hwref-capture
+HWREF_CHUNK_BYTES = 4800  # 100ms @ 24kHz S16_LE mono
+
+
+def encode_hwref_play_frames(
+    pcm16: bytes | bytearray,
+    *,
+    max_chunk_bytes: int = HWREF_CHUNK_BYTES,
+) -> bytes:
+    """Wrap raw 24kHz mono S16_LE PCM in o5-hwref-capture's 5-byte framed stdin protocol.
+
+    Each frame is ``struct.pack('<BI', 0x50, len(chunk)) + chunk`` with an even payload
+    length <= 65530 bytes (``o5-hwref-capture`` rejects raw unframed PCM on stdin).
+    """
+    raw = bytes(pcm16 or b"")
+    if len(raw) % 2:
+        raw = raw[:-1]
+    if not raw:
+        return b""
+    limit = max(2, min(HWREF_MAX_FRAME_PAYLOAD, int(max_chunk_bytes)))
+    if limit % 2:
+        limit -= 1
+    out = bytearray()
+    for off in range(0, len(raw), limit):
+        chunk = raw[off : off + limit]
+        out.extend(struct.pack("<BI", HWREF_FRAME_PLAY, len(chunk)))
+        out.extend(chunk)
+    return bytes(out)
 
 
 def _scale_pcm16(pcm: bytes, gain: float) -> bytes:
@@ -125,34 +160,88 @@ class NullAudioBackend(AudioBackendBase):
 
 
 class HwRefCaptureBackend(AudioBackendBase):
-    """Vendor ``o5-hwref-capture`` subprocess backend (AX630C hardware VQE AEC)."""
+    """Vendor ``o5-hwref-capture`` subprocess backend (AX630C hardware VQE AEC).
+
+    Note: ``o5-hwref-capture`` always accepts 24kHz mono S16_LE PCM on stdin and
+    internally resamples to ``--play-rate`` (e.g. 48000 Hz) for ALSA playback and
+    16000 Hz for AEC reference. ``upsample_stdin_to_play_rate`` is provided only
+    as an explicit override for testing or alternate helper builds.
+    """
 
     def __init__(
         self,
         binary_path: str | Path = HWREF_CAPTURE_PATH_DEFAULT,
         *,
         engine: str = "axfixed",
-        play_rate: int = OUTPUT_SAMPLE_RATE,
+        route: int = DEFAULT_HWREF_ROUTE,
+        play_rate: int = DEFAULT_HWREF_PLAY_RATE,
         device: str = ALSA_PLAY_DEVICE,
+        stdin_rate: int = OUTPUT_SAMPLE_RATE,
+        stats_interval_s: int = 0,
+        upsample_stdin_to_play_rate: bool = False,
     ) -> None:
         self.binary_path = Path(binary_path)
         self.engine = engine if engine in ("axfixed", "axfloat", "speex", "off") else "axfixed"
+        try:
+            self.route = max(0, min(4, int(route)))
+        except (TypeError, ValueError):
+            self.route = DEFAULT_HWREF_ROUTE
         self.play_rate = int(play_rate)
+        self.stdin_rate = int(stdin_rate)
         self.device = device
+        self.stats_interval_s = max(0, int(stats_interval_s or 0))
+        self.upsample_stdin_to_play_rate = bool(upsample_stdin_to_play_rate)
         self._proc: subprocess.Popen[bytes] | None = None
         self._lock = threading.Lock()
+        self._stdin_lock = threading.Lock()
         self._play_until = 0.0
         self._write_q: queue.Queue[bytes | None] = queue.Queue(maxsize=64)
         self._write_stop = threading.Event()
         self._write_thread: threading.Thread | None = None
+        self._stderr_thread: threading.Thread | None = None
+        self._stderr_tail: list[str] = []
+        self._closing = False
+        self._ever_opened = False
+        self._resample_prev_sample: int | None = None
+        self.crashed = False
+        self.exit_code: int | None = None
+        self.last_cmd: list[str] = []
         self.available = self.binary_path.is_file() and os.access(str(self.binary_path), os.X_OK)
         self.last_error = ""
+
+    def _stderr_loop(self, pipe: Any) -> None:
+        try:
+            while True:
+                raw = pipe.readline()
+                if not raw:
+                    break
+                line = raw.decode("utf-8", errors="replace").strip()
+                if not line:
+                    continue
+                with self._lock:
+                    self._stderr_tail.append(line)
+                    if len(self._stderr_tail) > 10:
+                        del self._stderr_tail[:-10]
+                    if "bad stdin" in line.lower() or "AX_AI_GetFrame" in line or "failed" in line.lower() or "error" in line.lower():
+                        self.last_error = line
+                        logger.warning("o5-hwref-capture stderr: %s", line)
+                    else:
+                        logger.debug("o5-hwref-capture stderr: %s", line)
+        except Exception:
+            pass
 
     def open(self) -> bool:
         if not self.available:
             return False
         start_thread: threading.Thread | None = None
+        stderr_thread: threading.Thread | None = None
         with self._lock:
+            self._closing = False
+            self._ever_opened = True
+            self._resample_prev_sample = None
+            self.crashed = False
+            self.exit_code = None
+            self._stderr_tail.clear()
             if self._proc is not None and self._proc.poll() is None:
                 proc_ok = True
             else:
@@ -160,20 +249,33 @@ class HwRefCaptureBackend(AudioBackendBase):
                     str(self.binary_path),
                     "--engine",
                     self.engine,
+                    "--route",
+                    str(self.route),
                     "--play-rate",
                     str(self.play_rate),
                     "--device",
                     self.device,
                 ]
+                if self.stats_interval_s > 0:
+                    cmd.extend(["--stats", str(self.stats_interval_s)])
+                self.last_cmd = list(cmd)
                 try:
                     self._proc = subprocess.Popen(
                         cmd,
                         stdin=subprocess.PIPE,
                         stdout=subprocess.PIPE,
-                        stderr=subprocess.DEVNULL,
+                        stderr=subprocess.PIPE,
                         bufsize=0,
                     )
                     proc_ok = True
+                    if self._proc.stderr is not None:
+                        stderr_thread = threading.Thread(
+                            target=self._stderr_loop,
+                            args=(self._proc.stderr,),
+                            name="pinea-o5-hwref-stderr",
+                            daemon=True,
+                        )
+                        self._stderr_thread = stderr_thread
                 except Exception as exc:
                     self.last_error = str(exc)
                     logger.warning("o5-hwref-capture start failed: %s", exc)
@@ -189,23 +291,43 @@ class HwRefCaptureBackend(AudioBackendBase):
                         daemon=True,
                     )
                     self._write_thread = start_thread
+        if stderr_thread is not None:
+            stderr_thread.start()
         if start_thread is not None:
             start_thread.start()
         return proc_ok
 
+    def _detect_crash_locked(self) -> bool:
+        if self._closing:
+            return False
+        if self.crashed:
+            return True
+        proc = self._proc
+        if proc is None:
+            return False
+        rc = proc.poll()
+        if rc is not None:
+            self.exit_code = rc
+            self.crashed = True
+            if not self.last_error and self._stderr_tail:
+                self.last_error = self._stderr_tail[-1]
+            return True
+        return False
+
+    def has_exited_abnormally(self) -> bool:
+        with self._lock:
+            return self._detect_crash_locked()
+
     def _reap_proc(self, proc: subprocess.Popen[bytes] | None) -> None:
         if proc is None:
             return
-        try:
-            if proc.stdin:
-                proc.stdin.close()
-        except Exception:
-            pass
-        try:
-            if proc.stdout:
-                proc.stdout.close()
-        except Exception:
-            pass
+        for attr in ("stdin", "stdout", "stderr"):
+            pipe = getattr(proc, attr, None)
+            if pipe is not None:
+                try:
+                    pipe.close()
+                except Exception:
+                    pass
         try:
             proc.terminate()
             proc.wait(timeout=0.3)
@@ -222,6 +344,10 @@ class HwRefCaptureBackend(AudioBackendBase):
     def _reset_proc(self, proc: subprocess.Popen[bytes] | None) -> None:
         with self._lock:
             if self._proc is proc:
+                if proc is not None and not self._closing:
+                    rc = proc.poll()
+                    self.exit_code = rc
+                    self.crashed = True
                 self._proc = None
         self._reap_proc(proc)
 
@@ -233,19 +359,33 @@ class HwRefCaptureBackend(AudioBackendBase):
         except queue.Empty:
             pass
         with self._lock:
+            self._closing = True
+            self._ever_opened = False
+            self._resample_prev_sample = None
             proc = self._proc
             self._proc = None
             th = self._write_thread
             self._write_thread = None
+            err_th = self._stderr_thread
+            self._stderr_thread = None
         self._reap_proc(proc)
         if th is not None and th.is_alive() and th is not threading.current_thread():
             th.join(timeout=0.5)
+        if err_th is not None and err_th.is_alive() and err_th is not threading.current_thread():
+            err_th.join(timeout=0.5)
         self._play_until = 0.0
 
     def read(self, max_bytes: int, timeout_s: float = 0.05) -> bytes:
         with self._lock:
             proc = self._proc
-        if proc is None or proc.stdout is None or proc.poll() is not None:
+        if proc is None or proc.stdout is None:
+            return b""
+        rc = proc.poll()
+        if rc is not None:
+            with self._lock:
+                if not self._closing:
+                    self.exit_code = rc
+                    self.crashed = True
             return b""
         try:
             raw_fd = proc.stdout.fileno()
@@ -271,56 +411,106 @@ class HwRefCaptureBackend(AudioBackendBase):
         if self._write_stop.is_set():
             return
         with self._lock:
+            if self._detect_crash_locked():
+                return
             proc = self._proc
-        if proc is None or proc.stdin is None or proc.poll() is not None:
-            if self._write_stop.is_set() or not self.open():
+            ever_opened = self._ever_opened
+            closing = self._closing
+        if proc is None or proc.stdin is None:
+            if self._write_stop.is_set() or closing or ever_opened or not self.open():
                 return
             with self._lock:
                 proc = self._proc
         if proc is None or proc.stdin is None:
             return
+        framed = encode_hwref_play_frames(chunk)
+        if not framed:
+            return
         try:
-            proc.stdin.write(chunk)
-            proc.stdin.flush()
+            with self._stdin_lock:
+                proc.stdin.write(framed)
+                proc.stdin.flush()
         except (BrokenPipeError, OSError, ValueError) as exc:
-            logger.debug("o5-hwref-capture write failed (%s); resetting process", exc)
+            logger.warning("o5-hwref-capture write failed (%s); resetting process", exc)
             self.last_error = str(exc)
             self._reset_proc(proc)
 
     def write(self, pcm24_pcm16: bytes) -> None:
         if not pcm24_pcm16:
             return
-        dur = len(pcm24_pcm16) / float(max(1, self.play_rate) * 2)
+        raw = bytes(pcm24_pcm16)
+        if self.upsample_stdin_to_play_rate and self.play_rate != self.stdin_rate:
+            with self._lock:
+                prev = self._resample_prev_sample
+                if self.play_rate == self.stdin_rate * 2:
+                    payload, last = upsample_2x_pcm16(raw, prev_sample=prev)
+                else:
+                    payload, last = resample_pcm16(
+                        raw,
+                        self.stdin_rate,
+                        self.play_rate,
+                        prev_sample=prev,
+                        return_state=True,
+                    )
+                self._resample_prev_sample = last
+            eff_rate = max(1, self.play_rate)
+        else:
+            payload = raw
+            eff_rate = max(1, self.stdin_rate)
+        if not payload:
+            return
+        dur = len(payload) / float(eff_rate * 2)
         self._play_until = max(self._play_until, time.monotonic() + dur)
         with self._lock:
+            if self._detect_crash_locked():
+                return
             proc = self._proc
+            ever_opened = self._ever_opened
+            closing = self._closing
             alive = proc is not None and proc.poll() is None
             th_alive = self._write_thread is not None and self._write_thread.is_alive()
         if not alive or not th_alive:
-            if not self.open():
+            if closing or ever_opened or not self.open():
                 return
         try:
-            self._write_q.put_nowait(bytes(pcm24_pcm16))
+            self._write_q.put_nowait(payload)
         except queue.Full:
             try:
                 self._write_q.get_nowait()
             except queue.Empty:
                 pass
             try:
-                self._write_q.put_nowait(bytes(pcm24_pcm16))
+                self._write_q.put_nowait(payload)
             except queue.Full:
                 pass
 
     def flush(self) -> None:
-        should_reopen = self.available
         try:
             while True:
                 self._write_q.get_nowait()
         except queue.Empty:
             pass
+        with self._lock:
+            self._resample_prev_sample = None
+            proc = self._proc
+            alive = proc is not None and proc.poll() is None and proc.stdin is not None
+            crashed = self.crashed
+        self._play_until = 0.0
+        if alive and not crashed and proc is not None and proc.stdin is not None:
+            try:
+                with self._stdin_lock:
+                    proc.stdin.write(HWREF_FLUSH_FRAME)
+                    proc.stdin.flush()
+                return
+            except (BrokenPipeError, OSError, ValueError) as exc:
+                logger.warning("o5-hwref-capture flush frame failed (%s); restarting helper", exc)
+                self.last_error = str(exc)
+                self._reset_proc(proc)
+        should_reopen = self.available and not self._closing
+        if not should_reopen:
+            return
         self.close()
-        if should_reopen:
-            self.open()
+        self.open()
 
     def is_playing(self) -> bool:
         with self._lock:
@@ -360,6 +550,7 @@ class SubbandAplayBackend(AudioBackendBase):
         self._play_thread: threading.Thread | None = None
         self._stop = threading.Event()
         self._lock = threading.Lock()
+        self._stdin_lock = threading.Lock()
         self._play_until = 0.0
         self._opened = False
         self.available = True
@@ -611,10 +802,35 @@ class SubbandAplayBackend(AudioBackendBase):
 
 def create_duplex_backend(cfg: dict[str, Any] | None = None) -> AudioBackendBase:
     rt = _extract_realtime_cfg(cfg)
+    voice_cfg = cfg.get("voice", {}) if isinstance(cfg, dict) else {}
+    duplex_cfg = voice_cfg.get("duplex", {}) if isinstance(voice_cfg, dict) else {}
+    if not isinstance(duplex_cfg, dict):
+        duplex_cfg = {}
     echo_mode = str(rt.get("echo_mode", "auto") or "auto").strip().lower()
-    binary = Path(str(rt.get("hwref_binary", HWREF_CAPTURE_PATH_DEFAULT)))
+    binary = Path(
+        str(duplex_cfg.get("hwref_binary") or rt.get("hwref_binary") or HWREF_CAPTURE_PATH_DEFAULT)
+    )
     if echo_mode in ("auto", "hwref", "axfixed") and binary.is_file() and os.access(str(binary), os.X_OK):
-        return HwRefCaptureBackend(binary, engine="axfixed")
+        route_raw = duplex_cfg.get("hwref_route", rt.get("hwref_route", DEFAULT_HWREF_ROUTE))
+        rate_raw = duplex_cfg.get("hwref_play_rate", rt.get("hwref_play_rate", DEFAULT_HWREF_PLAY_RATE))
+        upsample = bool(duplex_cfg.get("hwref_upsample_stdin", rt.get("hwref_upsample_stdin", False)))
+        stats_s = int(duplex_cfg.get("hwref_stats_interval_s", 0) or 0)
+        try:
+            route = max(0, min(4, int(route_raw)))
+        except (TypeError, ValueError):
+            route = DEFAULT_HWREF_ROUTE
+        try:
+            play_rate = int(rate_raw)
+        except (TypeError, ValueError):
+            play_rate = DEFAULT_HWREF_PLAY_RATE
+        return HwRefCaptureBackend(
+            binary,
+            engine="axfixed",
+            route=route,
+            play_rate=play_rate,
+            stats_interval_s=stats_s,
+            upsample_stdin_to_play_rate=upsample,
+        )
     duck = float(rt.get("mic_duck_while_playing", 0.25) or 0.0)
     gate = bool(rt.get("mic_gate_while_playing", False)) or echo_mode in ("gate", "half_duplex")
     return SubbandAplayBackend(
@@ -633,11 +849,15 @@ class DuplexAudioPipeline:
         cfg: dict[str, Any] | None = None,
         *,
         backend: Any = None,
+        audio_mgr: Any = None,
+        wake_listener: Any = None,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self.cfg = cfg or {}
         self.rt = _extract_realtime_cfg(self.cfg)
         self.clock = clock
+        self.audio_mgr = audio_mgr
+        self.wake_listener = wake_listener
         self.echo_mode = str(self.rt.get("echo_mode", "auto") or "auto").strip().lower()
         self.input_volume = float(self.rt.get("input_volume", 1.0) or 1.0)
         if self.input_volume > 2.0 and self.input_volume <= 100.0:
@@ -655,10 +875,13 @@ class DuplexAudioPipeline:
         self.allow_barge_in = bool(self.rt.get("allow_barge_in", True))
         self.unit_bytes = UNIT_BYTES_16K
         self.mic_db = -60.0
+        self.fallback_triggered = False
+        self._duplex_acquired = False
         self._backend = backend
         self._owns_backend = backend is None
         self._opened = False
         self._lock = threading.Lock()
+        self._fallback_lock = threading.Lock()
         self._play_until = 0.0
         self._last_output_ts = 0.0
         self.on_mic_level: Callable[[float], None] | None = None
@@ -680,35 +903,138 @@ class DuplexAudioPipeline:
             vol = vol / 100.0
         self.output_volume = max(0.0, min(2.0, vol))
 
-    def open(self) -> bool:
-        with self._lock:
-            if self._opened:
-                return True
-            self._opened = True
-        backend = self.backend
-        try:
-            ok = backend.open()
-        except Exception as exc:
-            logger.warning("Duplex audio open failed: %s", exc)
-            ok = False
-        if not ok and self._owns_backend and isinstance(backend, HwRefCaptureBackend):
-            try:
-                backend.close()
-            except Exception:
-                pass
+    def _fallback_to_subband(self, reason: str, failed_backend: Any = None) -> bool:
+        with self._fallback_lock:
+            with self._lock:
+                if failed_backend is not None and self._backend is not failed_backend:
+                    return self._backend is not None
+                if not self._opened and reason != "open_failed":
+                    return False
+                target_failed = failed_backend if failed_backend is not None else self._backend
+            last_err = getattr(target_failed, "last_error", "") if target_failed is not None else ""
+            exit_code = getattr(target_failed, "exit_code", None) if target_failed is not None else None
+            logger.warning(
+                "o5-hwref-capture %s (exit=%s, detail=%s); falling back to SubbandAplayBackend",
+                reason,
+                exit_code,
+                last_err or "unknown",
+            )
+            if target_failed is not None:
+                try:
+                    target_failed.close()
+                except Exception:
+                    pass
             alt = SubbandAplayBackend(
                 echo_mode=self.echo_mode if self.echo_mode not in ("auto", "hwref", "axfixed") else "subband",
                 mic_duck=self.mic_duck,
                 mic_gate_while_playing=self.mic_gate_while_playing,
                 gate_tail_ms=int(self.gate_tail_s * 1000),
             )
-            with self._lock:
-                self._backend = alt
             try:
                 ok = bool(alt.open())
             except Exception as exc:
                 logger.warning("Duplex audio fallback open failed: %s", exc)
                 ok = False
+            close_alt = False
+            with self._lock:
+                if not self._opened and reason != "open_failed":
+                    close_alt = True
+                elif failed_backend is not None and self._backend is not failed_backend:
+                    close_alt = True
+                else:
+                    self._backend = alt
+                    self.fallback_triggered = True
+            if close_alt:
+                try:
+                    alt.close()
+                except Exception:
+                    pass
+                return False
+            return ok
+
+    def preempt_for_alert(self) -> None:
+        """Yield plughw:0,1 immediately so an urgent alert can play without contention."""
+        with self._lock:
+            self._play_until = 0.0
+            self._subband_far_until = 0.0
+            self._subband_far_level = 0.0
+            backend = self._backend
+            release_duplex = self._duplex_acquired
+            self._duplex_acquired = False
+        try:
+            if backend is not None:
+                if isinstance(backend, HwRefCaptureBackend):
+                    try:
+                        backend.close()
+                    except Exception as exc:
+                        logger.debug("Duplex hwref close on alert preempt failed: %s", exc)
+                else:
+                    fn = getattr(backend, "flush", None)
+                    if callable(fn):
+                        try:
+                            fn()
+                        except Exception as exc:
+                            logger.debug("Duplex flush on alert preempt failed: %s", exc)
+        finally:
+            if release_duplex and self.audio_mgr is not None:
+                rel_fn = getattr(self.audio_mgr, "release_duplex", None)
+                if callable(rel_fn):
+                    try:
+                        rel_fn()
+                    except Exception:
+                        pass
+
+    def open(self) -> bool:
+        with self._lock:
+            if self._opened:
+                return True
+            self._opened = True
+        # Ensure wake-word worker released /dev/snd/pcmC0D0c before capture opens.
+        if self.wake_listener is not None:
+            mic_rel = getattr(self.wake_listener, "_mic_released", None)
+            pause_fn = getattr(self.wake_listener, "pause", None)
+            if callable(pause_fn) and (mic_rel is None or not mic_rel.is_set()):
+                try:
+                    released = pause_fn(wait_timeout_s=2.5)
+                    if not released:
+                        logger.warning("WakeWordListener did not confirm mic release before duplex open")
+                except Exception as exc:
+                    logger.debug("WakeWordListener pause check failed: %s", exc)
+        # Coordinate exclusive playback lock and ensure DAC gain/unmute safely.
+        if self.audio_mgr is not None:
+            acq_fn = getattr(self.audio_mgr, "acquire_duplex", None)
+            if callable(acq_fn):
+                try:
+                    acq_ok = acq_fn(on_preempt=self.preempt_for_alert)
+                    if acq_ok is False:
+                        logger.warning("AudioManager acquire_duplex timed out; proceeding without exclusive lock")
+                    else:
+                        self._duplex_acquired = True
+                except Exception as exc:
+                    logger.debug("AudioManager acquire_duplex skipped: %s", exc)
+            ready_fn = getattr(self.audio_mgr, "ensure_speaker_ready", None)
+            if callable(ready_fn):
+                try:
+                    ready_fn(force=True)
+                except TypeError:
+                    try:
+                        ready_fn()
+                    except Exception as exc:
+                        logger.debug("AudioManager ensure_speaker_ready skipped: %s", exc)
+                except Exception as exc:
+                    logger.debug("AudioManager ensure_speaker_ready skipped: %s", exc)
+        backend = self.backend
+        try:
+            ok = bool(backend.open())
+        except Exception as exc:
+            logger.warning("Duplex audio open failed: %s", exc)
+            ok = False
+        if (
+            self._owns_backend
+            and isinstance(backend, HwRefCaptureBackend)
+            and (not ok or backend.has_exited_abnormally())
+        ):
+            ok = self._fallback_to_subband("open_failed" if not ok else "exited_immediately", backend)
         if not ok:
             logger.warning("Duplex audio backend unavailable; using zero mic units")
         return bool(ok)
@@ -718,17 +1044,28 @@ class DuplexAudioPipeline:
 
     def close(self) -> None:
         with self._lock:
-            if not self._opened and self._backend is None:
+            if not self._opened and self._backend is None and not self._duplex_acquired:
                 return
             self._opened = False
             backend = self._backend
             if self._owns_backend:
                 self._backend = None
-        if backend is not None:
-            try:
-                backend.close()
-            except Exception as exc:
-                logger.debug("Duplex audio close error: %s", exc)
+            release_duplex = self._duplex_acquired
+            self._duplex_acquired = False
+        try:
+            if backend is not None:
+                try:
+                    backend.close()
+                except Exception as exc:
+                    logger.debug("Duplex audio close error: %s", exc)
+        finally:
+            if release_duplex and self.audio_mgr is not None:
+                rel_fn = getattr(self.audio_mgr, "release_duplex", None)
+                if callable(rel_fn):
+                    try:
+                        rel_fn()
+                    except Exception:
+                        pass
         self._play_until = 0.0
         self.mic_db = -60.0
 
@@ -755,6 +1092,13 @@ class DuplexAudioPipeline:
 
     def _read_raw_unit(self, timeout_s: float = 1.05) -> bytes:
         backend = self.backend
+        if (
+            self._owns_backend
+            and isinstance(backend, HwRefCaptureBackend)
+            and backend.has_exited_abnormally()
+        ):
+            self._fallback_to_subband("runtime_exit", backend)
+            backend = self.backend
         read_unit = getattr(backend, "read_unit_16k", None)
         if callable(read_unit):
             try:
@@ -860,6 +1204,14 @@ class DuplexAudioPipeline:
             self._subband_far_level = max(0.01, min(1.0, 1.0 if dur > 0 else 0.0))
             self._subband_far_until = max(self._subband_far_until, now + dur + self.gate_tail_s)
             backend = self._backend
+        if (
+            self._owns_backend
+            and isinstance(backend, HwRefCaptureBackend)
+            and backend.has_exited_abnormally()
+        ):
+            self._fallback_to_subband("runtime_exit", backend)
+            with self._lock:
+                backend = self._backend
         if backend is not None:
             writer = getattr(backend, "write", None)
             if not callable(writer):
@@ -880,6 +1232,14 @@ class DuplexAudioPipeline:
             self._subband_far_until = 0.0
             self._subband_far_level = 0.0
             backend = self._backend
+        if (
+            self._owns_backend
+            and isinstance(backend, HwRefCaptureBackend)
+            and backend.has_exited_abnormally()
+        ):
+            self._fallback_to_subband("runtime_exit", backend)
+            with self._lock:
+                backend = self._backend
         if backend is not None:
             fn = getattr(backend, "flush", None)
             if callable(fn):

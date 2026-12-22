@@ -1,5 +1,6 @@
 """Hybrid ASR client combining LAN SenseVoice with on-device offline NPU KWS."""
 import logging
+import re
 import time
 from typing import Any
 
@@ -9,6 +10,17 @@ from voice.audio_mgr import pcm_bytes_to_wav_bytes
 from voice.offline_asr import OfflineCommandASR
 
 logger = logging.getLogger(__name__)
+
+_SENSEVOICE_TAG_RE = re.compile(r"<\|[^|>]+\|>")
+_HAS_WORD_CHAR_RE = re.compile(r"[^\W_]")
+
+
+def clean_asr_transcript(raw_text: Any) -> str:
+    """Strip SenseVoice control tags and drop punctuation-only noise results."""
+    cleaned = _SENSEVOICE_TAG_RE.sub("", str(raw_text or "")).strip()
+    if not cleaned or not _HAS_WORD_CHAR_RE.search(cleaned):
+        return ""
+    return cleaned
 
 
 class SenseVoiceASRClient:
@@ -71,7 +83,7 @@ class SenseVoiceASRClient:
                 payload = resp.json()
                 self.last_online = True
                 self.last_backend = "lan_sensevoice"
-                return str(payload.get("text") or "").strip()
+                return clean_asr_transcript(payload.get("text"))
             except (requests.ConnectionError, requests.Timeout) as exc:
                 last_exc = exc
                 if attempt == 0:

@@ -327,14 +327,63 @@ class StateStore:
         self.mark_dirty()
 
     # ---------------- Vision & Voice ----------------
+    def is_privacy_mode(self) -> bool:
+        with self._lock:
+            return bool(self.privacy_mode)
+
+    def is_screen_awake(self) -> bool:
+        with self._lock:
+            return bool(self.screen_awake)
+
+    def is_voice_open(self) -> bool:
+        with self._lock:
+            return bool(self.voice_status.get("open"))
+
+    def vision_loop_flags(self) -> tuple[bool, bool, bool, bool]:
+        """Fast O(1) read for the vision loop without deep-copying HA entities."""
+        with self._lock:
+            return (
+                bool(self.privacy_mode),
+                bool(self.screen_awake),
+                bool(self.health.get("throttled", False)),
+                bool(self.voice_status.get("open", False)),
+            )
+
+    def get_vision_field(self, key: str, default: Any = None) -> Any:
+        with self._lock:
+            return deepcopy(self.vision_status.get(key, default))
+
     def update_vision(self, **fields: Any) -> None:
+        visible_keys = {
+            "arming_mode",
+            "mode",
+            "active",
+            "person_present",
+            "pet_present",
+            "last_summary",
+            "away_pending",
+            "auto_leave_paused_reason",
+        }
+        changed_visible = False
+        changed_any = False
         with self._lock:
             for k, v in fields.items():
                 if k == "rules" and isinstance(v, dict):
-                    self.vision_status["rules"].update(v)
+                    if any(self.vision_status["rules"].get(rk) != rv for rk, rv in v.items()):
+                        self.vision_status["rules"].update(v)
+                        changed_any = True
+                        changed_visible = True
                 else:
-                    self.vision_status[k] = deepcopy(v)
-        self.mark_dirty()
+                    if self.vision_status.get(k) != v:
+                        self.vision_status[k] = deepcopy(v)
+                        changed_any = True
+                        if k in visible_keys:
+                            changed_visible = True
+            should_dirty = changed_any and (
+                changed_visible or (self.screen_awake and self.active_tab == 2)
+            )
+        if should_dirty:
+            self.mark_dirty()
 
     def set_rule_enabled(self, rule_id: str, enabled: bool) -> None:
         with self._lock:

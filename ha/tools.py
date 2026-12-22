@@ -142,6 +142,20 @@ def _norm_match_text(text: str) -> str:
     return re.sub(r"\s+", "", str(text or "")).lower()
 
 
+def _coerce_bool_param(val: Any, default: bool = True) -> bool:
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, (int, float)):
+        return bool(val)
+    if isinstance(val, str):
+        low = val.strip().lower()
+        if low in ("false", "0", "off", "no", "关", "关闭"):
+            return False
+        if low in ("true", "1", "on", "yes", "开", "打开"):
+            return True
+    return default
+
+
 def is_high_risk_action(domain: str, service: str, entity_id: str = "") -> bool:
     dom = (domain or "").strip().lower()
     if not dom and "." in entity_id:
@@ -508,7 +522,7 @@ class HAToolExecutor:
         if tool_name == "ha_control_light":
             return self.ha.set_light(
                 entity_id=str(params["entity_id"]),
-                on=bool(params.get("on", True)),
+                on=_coerce_bool_param(params.get("on", True), True),
                 brightness_pct=params.get("brightness_pct"),
             )
 
