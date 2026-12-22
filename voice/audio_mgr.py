@@ -244,6 +244,22 @@ class AudioArbiter:
             self._duplex_on_preempt = None
             self._duplex_released.set()
 
+    def cancel_playback(self, *, only_if_below: int | str | None = None) -> bool:
+        """Cancel active aplay playback (optionally only when its priority is lower)."""
+        threshold = None if only_if_below is None else _priority_rank(only_if_below)
+        with self._state_lock:
+            cancel_ev = self._active_cancel
+            proc = self._active_proc
+            cur_prio = self._active_priority
+            if cancel_ev is None:
+                return False
+            if threshold is not None and cur_prio >= threshold:
+                return False
+            cancel_ev.set()
+        if proc is not None:
+            _stop_proc(proc)
+        return True
+
     def request_playback(
         self,
         priority: int | str = 0,

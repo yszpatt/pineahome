@@ -884,6 +884,7 @@ class ScenesRulesTests(unittest.TestCase):
             vlm_used=False, vlm_confirmed=False, degraded=False,
         )
         sess.post.assert_not_called()
+        self.assertTrue(ctrl.vision.wait_tts_idle(timeout=2.0))
         tts_spy.speak.assert_called_once_with(
             "客厅无人，即将进入离家守护模式",
             priority="normal",

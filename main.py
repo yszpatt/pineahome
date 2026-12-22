@@ -234,6 +234,7 @@ class PineaHomeController:
             tts_router=self.tts,
             ha_client=self.ha,
             cfg_getter=lambda: self.cfg,
+            async_tts=True,
         )
         self.bus.subscribe("device.privacy_changed", self._on_privacy_changed)
         self.bus.subscribe("scene.triggered", self._on_scene_triggered_arming)
@@ -368,6 +369,8 @@ class PineaHomeController:
             auto_leave_paused_reason=rule_st["auto_leave_paused_reason"],
             post_leave_guard_remaining_s=rule_st["post_leave_guard_remaining_s"],
         )
+        if not rule_st.get("pre_off_warned") and getattr(self, "vision", None) is not None:
+            self.vision.clear_stale_warning_summary(reason=f"arming_mode:{normalized}")
         if normalized != prev_mode:
             try:
                 self.event_store.set_runtime_state(
@@ -418,6 +421,8 @@ class PineaHomeController:
         sid = str(scene_id or "").strip()
         if not str(source or "").strip().lower().startswith("vision:") and sid != "scene.leave_home":
             self.rules.record_activity()
+            if getattr(self, "vision", None) is not None:
+                self.vision.clear_stale_warning_summary(reason="activity")
         prev_toast = self.store.snapshot().get("active_toast")
         prev_toast_id = prev_toast.get("id") if isinstance(prev_toast, dict) else None
         res = self.tools.execute("ha_trigger_scene", {"scene_id": sid, "source": source})
@@ -455,7 +460,15 @@ class PineaHomeController:
         return res
 
     def close(self) -> None:
-        """Gracefully release event store resources on shutdown."""
+        """Gracefully release async TTS workers and event store resources on shutdown."""
+        try:
+            self.dispatcher.close(timeout=2.0)
+        except Exception:
+            pass
+        try:
+            self.vision._tts_worker.stop(timeout=2.0)
+        except Exception:
+            pass
         try:
             self.event_store.close()
         except Exception:
@@ -642,6 +655,8 @@ class PineaHomeController:
         self.store.set_screen_awake(True)
         self.last_interaction_ts = pytime.monotonic()
         self.rules.record_activity(self.last_interaction_ts)
+        if getattr(self, "vision", None) is not None:
+            self.vision.clear_stale_warning_summary(reason="activity")
         mode = "realtime" if self._realtime_enabled() else "legacy"
         self.store.update_voice(
             open=True,
@@ -859,6 +874,8 @@ class PineaHomeController:
             "lock_action",
         ):
             self.rules.record_activity(self.last_interaction_ts)
+            if getattr(self, "vision", None) is not None:
+                self.vision.clear_stale_warning_summary(reason="activity")
         if action == "wake":
             self.store.set_screen_awake(True)
             return

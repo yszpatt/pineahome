@@ -8,7 +8,7 @@ import threading
 import time
 from typing import Any
 
-from core.alert_dispatcher import is_quiet_now
+from core.alert_dispatcher import AsyncTTSWorker, _call_tts_speak, is_quiet_now
 from core.event_bus import EventBus
 from core.state_store import StateStore
 from ha.tools import HAToolExecutor
@@ -47,6 +47,9 @@ class VisionPipeline:
         event_store: Any = None,
         alert_dispatcher: Any = None,
         scene_trigger: Any = None,
+        *,
+        async_tts: bool = True,
+        tts_queue_maxsize: int = 4,
     ) -> None:
         self.cfg = cfg
         self.rules = rule_engine
@@ -119,6 +122,14 @@ class VisionPipeline:
         self._inflight_keys: set[str] = set()
         self._vlm_dropped_count = 0
         self._vlm_evicted_count = 0
+        self.async_tts = bool(async_tts)
+        self._tts_worker = AsyncTTSWorker(
+            lambda: self.tts,
+            maxsize=tts_queue_maxsize,
+            name="pinea-vision-tts",
+        )
+        self._summary_lock = threading.Lock()
+        self._last_summary_rule_id = ""
 
         self.bus.subscribe("device.privacy_changed", self._on_privacy_event)
         self.bus.subscribe("scene.triggered", self._on_scene_triggered)
@@ -183,8 +194,59 @@ class VisionPipeline:
         epoch = self._privacy_transition(priv)
         return priv, epoch
 
+    def _dispatch_alert(self, *args: Any, **kwargs: Any) -> Any:
+        try:
+            return self.dispatcher.dispatch(*args, async_tts=self.async_tts, **kwargs)
+        except TypeError:
+            return self.dispatcher.dispatch(*args, **kwargs)
+
+    def _speak_tts(self, text: str, *, priority: str, prompt_id: str = "") -> None:
+        if self.tts is None or not text:
+            return
+        if self.async_tts:
+            self._tts_worker.enqueue(text, priority=priority, prompt_id=prompt_id)
+            return
+        _call_tts_speak(self.tts, text, priority=priority, prompt_id=prompt_id)
+
+    def wait_tts_idle(self, timeout: float = 5.0) -> bool:
+        """Wait for both VisionPipeline fallback TTS and dispatcher async TTS workers."""
+        deadline = time.monotonic() + max(0.0, float(timeout))
+        local_idle = self._tts_worker.wait_idle(timeout=max(0.0, deadline - time.monotonic()))
+        disp_idle = True
+        disp_wait = getattr(self.dispatcher, "wait_tts_idle", None)
+        if callable(disp_wait):
+            disp_idle = bool(disp_wait(timeout=max(0.0, deadline - time.monotonic())))
+        return bool(local_idle and disp_idle)
+
+    def _set_last_summary_owner(self, rule_id: str) -> None:
+        with self._summary_lock:
+            self._last_summary_rule_id = str(rule_id or "").strip()
+
+    def clear_stale_warning_summary(self, *, reason: str = "") -> bool:
+        """Clear stale auto_leave_warning text once countdown resets or exits warning window."""
+        should_clear = False
+        with self._summary_lock:
+            if self._last_summary_rule_id == "auto_leave_warning":
+                self._last_summary_rule_id = ""
+                should_clear = True
+            elif self._last_summary_rule_id == "":
+                try:
+                    cur = str(
+                        (self.store.snapshot().get("vision_status") or {}).get("last_summary") or ""
+                    )
+                except Exception:
+                    cur = ""
+                if "将自动切换离家模式" in cur or "即将自动离家" in cur:
+                    should_clear = True
+        if not should_clear:
+            return False
+        self.store.update_vision(last_summary="")
+        logger.debug("Cleared stale auto_leave_warning summary (reason=%s)", reason or "reset")
+        return True
+
     def _on_privacy_mode_changed(self, enabled: bool) -> None:
         self._bump_privacy_epoch(bool(enabled))
+        self.clear_stale_warning_summary(reason="privacy_mode")
         if enabled:
             # Immediately release all in-memory camera frames before closing camera.
             self.frame_ring.clear()
@@ -244,10 +306,11 @@ class VisionPipeline:
             return []
         names = "、".join(item["name"] for item in forgotten[:4])
         msg = f"离家巡检发现尚未关闭：{names}"
+        self._set_last_summary_owner("leave_audit")
         self.store.update_vision(last_summary=msg, last_event_ts=time.time())
         dispatch_speech = "" if silent else msg
         if self.dispatcher is not None:
-            self.dispatcher.dispatch(
+            self._dispatch_alert(
                 "leave_audit",
                 "leave_audit",
                 "warning",
@@ -260,10 +323,7 @@ class VisionPipeline:
         else:
             self.store.push_alert("离家防呆提醒", msg, severity="warning", source="vision")
             if dispatch_speech and self.tts is not None:
-                try:
-                    self.tts.speak(dispatch_speech, priority="alert", prompt_id="leave_audit")
-                except TypeError:
-                    self.tts.speak(dispatch_speech, priority="alert")
+                self._speak_tts(dispatch_speech, priority="alert", prompt_id="leave_audit")
         return forgotten
 
     # ---------------- Camera Lifecycle (AX_POOL Safe) ----------------
@@ -322,6 +382,7 @@ class VisionPipeline:
             except Exception as exc:
                 self._cam = None
                 self._detector_mode = "unavailable"
+                self._set_last_summary_owner("")
                 self.store.update_vision(
                     active=False,
                     mode="error",
@@ -704,6 +765,7 @@ class VisionPipeline:
             if not isinstance(trig, RuleTrigger):
                 return
             if not decision.degraded and not decision.confirmed:
+                self._set_last_summary_owner("")
                 self.store.update_vision(
                     last_summary=f"VLM 复核排除: {decision.summary}",
                     last_vlm_summary=decision.summary,
@@ -729,6 +791,7 @@ class VisionPipeline:
 
     def _finalize_qa(self, task: dict[str, Any], decision: VLMDecision, arming_mode: str) -> None:
         now = time.time()
+        self._set_last_summary_owner("")
         self.store.update_vision(
             last_summary=decision.summary,
             last_vlm_summary=decision.summary,
@@ -738,7 +801,7 @@ class VisionPipeline:
         title = str(task.get("title") or "客厅画面复核")
         rule_id = str(task.get("rule_id") or "manual_review")
         if self.dispatcher is not None:
-            self.dispatcher.dispatch(
+            self._dispatch_alert(
                 "qa",
                 rule_id,
                 "info",
@@ -761,6 +824,7 @@ class VisionPipeline:
         arming_mode: str,
     ) -> None:
         now = time.time()
+        self._set_last_summary_owner("")
         self.store.update_vision(
             last_summary=decision.summary,
             last_vlm_summary=decision.summary,
@@ -769,7 +833,7 @@ class VisionPipeline:
         )
         title = str(task.get("title") or ("画面变化摘要" if task_type == "change_digest" else "空间巡检摘要"))
         if self.dispatcher is not None:
-            self.dispatcher.dispatch(
+            self._dispatch_alert(
                 task_type,
                 str(task.get("rule_id") or ""),
                 "info",
@@ -800,11 +864,12 @@ class VisionPipeline:
         }
         if vlm_used:
             updates["last_vlm_summary"] = summary
+        self._set_last_summary_owner(trig.rule_id)
         self.store.update_vision(**updates)
         arming_mode = self._current_arming_mode()
         prompt_id = str(getattr(trig, "prompt_id", "") or trig.rule_id or "").strip()
         if self.dispatcher is not None:
-            self.dispatcher.dispatch(
+            self._dispatch_alert(
                 "rule_trigger",
                 trig.rule_id,
                 trig.severity,
@@ -821,10 +886,7 @@ class VisionPipeline:
             self.store.push_alert(trig.title, summary, severity=trig.severity, source="vision")
             if speech and self.tts is not None:
                 priority = "alert" if trig.severity in ("warning", "alert") else "normal"
-                try:
-                    self.tts.speak(speech, priority=priority, prompt_id=prompt_id)
-                except TypeError:
-                    self.tts.speak(speech, priority=priority)
+                self._speak_tts(speech, priority=priority, prompt_id=prompt_id)
         self.bus.publish(
             "vision.rule_triggered",
             {
@@ -932,6 +994,7 @@ class VisionPipeline:
 
     # ---------------- Worker Loop ----------------
     def start(self) -> None:
+        self._tts_worker.reopen()
         if self._thread and self._thread.is_alive():
             with self._vlm_worker_lock:
                 self._worker_stop.clear()
@@ -954,6 +1017,7 @@ class VisionPipeline:
             self._thread.join(timeout=2.5)
         if self._vlm_worker and self._vlm_worker.is_alive():
             self._vlm_worker.join(timeout=3.0)
+        self._tts_worker.stop(timeout=2.0)
         self.close_camera()
         self.frame_ring.clear()
         with self._dedup_lock:
@@ -984,6 +1048,7 @@ class VisionPipeline:
                 if self._last_eval_mono is not None and hasattr(self.rules, "reset_tracking_after_gap"):
                     reconnect_mono = time.monotonic()
                     self.rules.reset_tracking_after_gap(now=reconnect_mono, reason="camera_reconnected")
+                    self.clear_stale_warning_summary(reason="camera_reconnected")
                     self._last_eval_mono = reconnect_mono
 
             try:
@@ -1071,6 +1136,7 @@ class VisionPipeline:
                 and hasattr(self.rules, "reset_tracking_after_gap")
             ):
                 self.rules.reset_tracking_after_gap(now=now_mono, reason="stream_gap")
+                self.clear_stale_warning_summary(reason="stream_gap")
             arming_mode = self._current_arming_mode()
             schedule_cfg = (self.cfg.get("vision") or {}).get("schedule") or {}
             quiet_now = is_quiet_now(schedule_cfg)
@@ -1083,12 +1149,30 @@ class VisionPipeline:
             self._last_eval_mono = now_mono
             for trig in triggers:
                 self._handle_trigger(trig)
+            if triggers:
+                post_trigger_mono = time.monotonic()
+                if self._last_eval_mono is None or post_trigger_mono > self._last_eval_mono:
+                    self._last_eval_mono = post_trigger_mono
+                snapshot_mono = max(now_mono, post_trigger_mono)
+            else:
+                snapshot_mono = now_mono
 
             rule_st = self.rules.status_snapshot(
-                now=now_mono,
+                now=snapshot_mono,
                 arming_mode=self._current_arming_mode(),
                 is_quiet_hours=quiet_now,
             )
+            pre_off_warn_s = float(al_cfg.get("pre_off_warn_s", 60.0))
+            rem_s = rule_st.get("auto_leave_remaining_s")
+            left_warn_window = (
+                not rule_st.get("pre_off_warned")
+                or bool(rule_st.get("auto_leave_paused_reason"))
+                or (rem_s is not None and (pre_off_warn_s <= 0.0 or float(rem_s) > pre_off_warn_s + 1.0))
+            )
+            if left_warn_window:
+                self.clear_stale_warning_summary(
+                    reason=str(rule_st.get("auto_leave_paused_reason") or "warning_window_exited")
+                )
             self.store.update_vision(
                 arming_mode=self._current_arming_mode(),
                 away_pending=rule_st["away_pending"],
