@@ -338,7 +338,7 @@ class StateStore:
     ) -> dict[str, Any]:
         now = time.time()
         entry = {
-            "id": f"al_{int(now * 1000)}",
+            "id": f"al_{time.time_ns()}",
             "title": title,
             "message": message,
             "severity": severity,

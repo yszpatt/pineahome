@@ -40,9 +40,11 @@ class VoiceIntentAgent:
         event_store: Any = None,
         vlm_client: Any = None,
         ws_connect: Any = None,
+        scene_trigger: Any = None,
     ) -> None:
         self.cfg = cfg
         self.tools = ha_tools
+        self.scene_trigger = scene_trigger
         self.store = state_store
         self.vision = vision_pipeline
         self.event_store = event_store
@@ -215,7 +217,10 @@ class VoiceIntentAgent:
         # 4. Scenes
         for alias, sc in self._scene_aliases:
             if alias in text:
-                res = self.tools.execute("ha_trigger_scene", {"scene_id": sc["id"], "source": "voice"})
+                if callable(self.scene_trigger):
+                    res = self.scene_trigger(sc["id"], "voice")
+                else:
+                    res = self.tools.execute("ha_trigger_scene", {"scene_id": sc["id"], "source": "voice"})
                 if res.get("ok"):
                     if res.get("warnings") and res.get("message"):
                         return IntentResult(handled=True, reply=str(res["message"]), mode="rule")

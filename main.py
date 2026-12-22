@@ -247,6 +247,7 @@ class PineaHomeController:
             self.bus,
             event_store=self.event_store,
             alert_dispatcher=self.dispatcher,
+            scene_trigger=self.trigger_scene,
         )
         self.asr = SenseVoiceASRClient(cfg)
         self.agent = VoiceIntentAgent(
@@ -256,6 +257,7 @@ class PineaHomeController:
             vision_pipeline=self.vision,
             event_store=self.event_store,
             vlm_client=self.vlm,
+            scene_trigger=self.trigger_scene,
         )
         self.wake_listener = WakeWordListener(cfg, on_wake=self._on_wake_word)
         self.watchdog = SystemWatchdog(cfg, self.store, self.bus, vlm_client=self.vlm)
@@ -325,7 +327,10 @@ class PineaHomeController:
             and cur_toast.get("id") != prev_toast_id
             and str(cur_toast.get("severity") or "") in ("warning", "alert")
         )
-        if not (sev == "info" and fresh_high_toast):
+        sev_rank = {"info": 0, "warning": 1, "alert": 2}
+        cur_rank = sev_rank.get(str((cur_toast or {}).get("severity") or ""), -1) if isinstance(cur_toast, dict) else -1
+        suppressed_by_fresh_high = fresh_high_toast and sev_rank.get(sev, 0) <= cur_rank
+        if not suppressed_by_fresh_high:
             self.store.push_alert(
                 title,
                 msg,

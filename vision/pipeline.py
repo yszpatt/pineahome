@@ -45,6 +45,7 @@ class VisionPipeline:
         event_bus: EventBus,
         event_store: Any = None,
         alert_dispatcher: Any = None,
+        scene_trigger: Any = None,
     ) -> None:
         self.cfg = cfg
         self.rules = rule_engine
@@ -55,6 +56,7 @@ class VisionPipeline:
         self.bus = event_bus
         self.event_store = event_store
         self.dispatcher = alert_dispatcher
+        self.scene_trigger = scene_trigger
 
         v_cfg = cfg.get("vision", {})
         self.idle_fps = max(1, int(v_cfg.get("idle_fps", 2)))
@@ -795,19 +797,29 @@ class VisionPipeline:
             },
         )
         if trig.scene_id:
-            scene_res = self.tools.execute(
-                "ha_trigger_scene",
-                {"scene_id": trig.scene_id, "source": f"vision:{trig.rule_id}"},
-            )
-            if not scene_res.get("ok") or scene_res.get("partial"):
-                warn_msg = str(scene_res.get("message") or scene_res.get("error") or "场景联动异常")
-                logger.warning("Vision rule %s scene %s warning: %s", trig.rule_id, trig.scene_id, warn_msg)
-                self.store.push_alert(
-                    f"场景联动提示 · {scene_res.get('scene_name') or trig.scene_id}",
-                    warn_msg,
-                    severity="warning",
-                    source="vision",
+            if self.store.snapshot().get("privacy_mode"):
+                logger.info(
+                    "Vision rule %s scene %s skipped: privacy_mode active",
+                    trig.rule_id,
+                    trig.scene_id,
                 )
+            else:
+                source = f"vision:{trig.rule_id}"
+                if callable(self.scene_trigger):
+                    scene_res = self.scene_trigger(trig.scene_id, source)
+                else:
+                    scene_res = self.tools.execute(
+                        "ha_trigger_scene",
+                        {"scene_id": trig.scene_id, "source": source},
+                    )
+                if not scene_res.get("ok") or scene_res.get("partial"):
+                    warn_msg = str(scene_res.get("message") or scene_res.get("error") or "场景联动异常")
+                    logger.warning(
+                        "Vision rule %s scene %s warning: %s",
+                        trig.rule_id,
+                        trig.scene_id,
+                        warn_msg,
+                    )
         if trig.rule_id == "welcome_home":
             self.store.set_screen_awake(True)
 

@@ -4,6 +4,7 @@ import re
 import time
 from typing import Any
 
+from core.alert_dispatcher import is_quiet_now
 from core.event_bus import EventBus
 from core.state_store import StateStore
 from ha.client import HomeAssistantClient
@@ -284,7 +285,10 @@ class HAToolExecutor:
             }
 
         cached = self.store.get_entity(target_eid)
-        if cached is not None and str(cached.get("state", "")).strip().lower() == "unavailable":
+        cached_state = (
+            str(cached.get("state", "")).strip().lower() if isinstance(cached, dict) else ""
+        )
+        if cached is not None and cached_state in ("unavailable", "unknown"):
             return {
                 "ok": False,
                 "status": "unavailable",
@@ -294,10 +298,14 @@ class HAToolExecutor:
                 "name": label,
                 "match_source": match_source,
                 "error": "entity_unavailable",
-                "message": f"{label}({target_eid})当前离线(unavailable)，跳过{action_verb}",
+                "message": f"{label}({target_eid})当前离线({cached_state})，跳过{action_verb}",
             }
 
-        svc_data = dict(action.get("data") or {})
+        svc_data = {
+            k: v
+            for k, v in (action.get("data") or {}).items()
+            if k not in ("area_id", "device_id", "entity_id")
+        }
         svc_data["entity_id"] = target_eid
         call_res = self.ha.call_service(domain, service, svc_data)
         if call_res.get("ok"):
@@ -330,6 +338,17 @@ class HAToolExecutor:
             "message": str(call_res.get("message") or f"{action_verb}{label}失败({err})"),
         }
 
+    @staticmethod
+    def _is_light_turn_on_action(action: dict[str, Any]) -> bool:
+        svc = str(action.get("service", "") or "").strip().lower()
+        if svc != "turn_on":
+            return False
+        domain = str(action.get("domain", "") or "").strip().lower()
+        if not domain:
+            eid = str(action.get("entity_id", "") or "").strip()
+            domain = eid.split(".", 1)[0].lower() if "." in eid else ""
+        return domain == "light"
+
     def _execute_trigger_scene(self, scene_id: str, source: str = "tool") -> dict[str, Any]:
         sc = self._find_scene_config(scene_id)
         scene_name = str((sc or {}).get("name") or scene_id)
@@ -347,7 +366,35 @@ class HAToolExecutor:
             for a in ((sc or {}).get("actions") or [])
             if isinstance(a, dict) and a.get("enabled", True)
         ]
-        action_results = [self._execute_scene_action(a) for a in enabled_actions]
+        schedule_cfg = (self.cfg.get("vision", {}) or {}).get("schedule", {}) or {}
+        monitor_cfg = (self.cfg.get("vision", {}) or {}).get("monitor", {}) or {}
+        current_arming = str(monitor_cfg.get("arming_mode", "") or "").strip().lower() or "-"
+        is_vision = str(source or "").strip().lower().startswith("vision")
+        quiet_skip = is_vision and is_quiet_now(schedule_cfg)
+
+        action_results: list[dict[str, Any]] = []
+        for act in enabled_actions:
+            if quiet_skip and self._is_light_turn_on_action(act):
+                label = str(act.get("name") or act.get("entity_id") or "目标设备").strip()
+                domain = str(act.get("domain", "") or "").strip().lower()
+                eid = str(act.get("entity_id", "") or "").strip()
+                if not domain and "." in eid:
+                    domain = eid.split(".", 1)[0].lower()
+                action_results.append(
+                    {
+                        "ok": False,
+                        "status": "quiet_skipped",
+                        "entity_id": eid,
+                        "domain": domain or "light",
+                        "service": "turn_on",
+                        "name": label,
+                        "match_source": "quiet_hours",
+                        "error": "quiet_hours_skipped",
+                        "message": f"静音时段跳过自动开灯：{label}",
+                    }
+                )
+                continue
+            action_results.append(self._execute_scene_action(act))
 
         ha_scene_exists = self.store.get_entity(scene_id) is not None
         force_ha_scene = bool((sc or {}).get("call_ha_scene", False))
@@ -410,11 +457,13 @@ class HAToolExecutor:
         )
         log_fn = logger.warning if (not scene_ok or warnings) else logger.info
         log_fn(
-            "[scene] scene=%s(%s) source=%s arming=%s ha_scene=%s actions=[%s] msg=%s",
+            "[scene] scene=%s(%s) source=%s quiet_vision=%s arming=%s arming_mode=%s ha_scene=%s actions=[%s] msg=%s",
             scene_id,
             scene_name,
             source,
+            "true" if quiet_skip else "false",
             mapped_arming or "-",
+            current_arming,
             ha_scene_log,
             actions_log,
             summary_msg,

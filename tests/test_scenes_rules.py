@@ -7,9 +7,11 @@ import sys
 import tempfile
 import threading
 import unittest
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
+import urllib.error
 import urllib.request
 
+import requests
 import yaml
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -87,6 +89,7 @@ class ScenesRulesTests(unittest.TestCase):
                     ],
                 },
                 "vision": {
+                    "schedule": {"quiet_hours_enabled": False},
                     "storage": {"db_path": ":memory:"},
                 },
             },
@@ -459,6 +462,16 @@ class ScenesRulesTests(unittest.TestCase):
         self.assertEqual(act_res["source"], "web")
         self.assertEqual(sess.post.call_args[0][0], "http://192.168.9.28:8123/api/services/light/turn_off")
 
+        for bad_scene in ("", "leave_home", "light.sofa"):
+            with self.assertRaises(urllib.error.HTTPError) as ctx:
+                _http_call(
+                    f"{base}/api/actions",
+                    method="POST",
+                    body={"action": "trigger_scene", "scene_id": bad_scene},
+                )
+            self.assertEqual(ctx.exception.code, 400)
+            ctx.exception.close()
+
         st_stat, stat_res = _http_call(f"{base}/api/status")
         self.assertEqual(st_stat, 200)
         self.assertEqual(stat_res["device"]["active_scene"], "scene.leave_home")
@@ -492,6 +505,282 @@ class ScenesRulesTests(unittest.TestCase):
         self.assertIsNotNone(toast)
         self.assertEqual(toast["severity"], "warning")
         self.assertIn("离家防呆提醒", toast["title"])
+
+    def test_voice_scene_entry_pushes_toast_and_returns_warnings(self) -> None:
+        ctrl, sess = self._make_controller(entities=self._default_entities("unavailable"))
+        res_warn = ctrl.agent.handle_text("回家")
+        self.assertTrue(res_warn.handled)
+        self.assertEqual(res_warn.mode, "rule")
+        self.assertIn("当前离线", res_warn.reply)
+        self.assertIn("unavailable", res_warn.reply)
+        sess.post.assert_not_called()
+        toast = ctrl.store.snapshot()["active_toast"]
+        self.assertIsNotNone(toast)
+        self.assertEqual(toast["severity"], "warning")
+        self.assertIn("场景", toast["title"])
+        self.assertEqual(toast["source"], "scene:voice")
+
+        # Success path still triggers HA and pushes an info toast.
+        ctrl.store.replace_entities(self._default_entities("on"))
+        res_ok = ctrl.agent.handle_text("离家")
+        self.assertTrue(res_ok.handled)
+        self.assertEqual(res_ok.reply, "已为您切换到离家模式")
+        self.assertEqual(sess.post.call_count, 1)
+        self.assertEqual(sess.post.call_args[0][0], "http://192.168.9.28:8123/api/services/light/turn_off")
+        toast_ok = ctrl.store.snapshot()["active_toast"]
+        self.assertIsNotNone(toast_ok)
+        self.assertEqual(toast_ok["severity"], "info")
+        self.assertEqual(toast_ok["source"], "scene:voice")
+
+    def test_unknown_entity_skips_ha_post_and_ui_marks_offline(self) -> None:
+        ctrl, sess = self._make_controller(entities=self._default_entities("unknown"))
+        res = ctrl.trigger_scene("scene.leave_home", source="touch")
+
+        self.assertTrue(res["ok"])
+        self.assertTrue(res["partial"])
+        self.assertFalse(res["actions_ok"])
+        self.assertEqual(res["actions"][0]["status"], "unavailable")
+        self.assertEqual(res["actions"][0]["error"], "entity_unavailable")
+        self.assertIn("unknown", res["actions"][0]["message"])
+        sess.post.assert_not_called()
+        toast = ctrl.store.snapshot()["active_toast"]
+        self.assertIsNotNone(toast)
+        self.assertEqual(toast["severity"], "warning")
+        self.assertIn("unknown", toast["message"])
+
+        ctrl.store.set_active_tab(1)
+        canvas = MockCanvas()
+        hm = HitMap()
+        render_app_frame(canvas, ctrl.store.snapshot(), ctrl.cfg, hm, assets=self.assets)
+        texts = [op[3] for op in canvas.ops if op[0] == "str"]
+        self.assertTrue(any("开沙发灯(离线)" in t for t in texts))
+        self.assertTrue(any("关沙发灯(离线)" in t for t in texts))
+
+    def test_ha_http_500_and_exception_degrade_to_warning(self) -> None:
+        ctrl, sess = self._make_controller(entities=self._default_entities("on"))
+        bad_resp = MagicMock()
+        bad_resp.status_code = 500
+        bad_resp.text = "error"
+        bad_resp.raise_for_status.side_effect = requests.HTTPError("500 Server Error")
+        sess.post.return_value = bad_resp
+        with patch("ha.client.pytime.sleep"):
+            res_500 = ctrl.trigger_scene("scene.leave_home", source="touch")
+        self.assertTrue(res_500["ok"])
+        self.assertTrue(res_500["partial"])
+        self.assertEqual(res_500["actions"][0]["status"], "error")
+        self.assertEqual(sess.post.call_count, 2)
+        toast = ctrl.store.snapshot()["active_toast"]
+        self.assertIsNotNone(toast)
+        self.assertEqual(toast["severity"], "warning")
+        self.assertIn("500 Server Error", toast["message"])
+
+        ctrl2, sess2 = self._make_controller(entities=self._default_entities("off"))
+        sess2.post.side_effect = requests.ConnectionError("ha down")
+        with patch("ha.client.pytime.sleep"):
+            res_exc = ctrl2.trigger_scene("scene.home_welcome", source="touch")
+        self.assertTrue(res_exc["ok"])
+        self.assertTrue(res_exc["partial"])
+        self.assertEqual(res_exc["actions"][0]["status"], "error")
+        self.assertIn("ha down", res_exc["actions"][0]["message"])
+        toast2 = ctrl2.store.snapshot()["active_toast"]
+        self.assertIsNotNone(toast2)
+        self.assertEqual(toast2["severity"], "warning")
+        self.assertIn("ha down", toast2["message"])
+
+    def test_validate_config_rejects_invalid_scene_config(self) -> None:
+        base = deep_merge(self.cfg, {})
+        bad_cases = [
+            ({"scenes": {}}, "scenes must be a list"),
+            ({"scenes": [{"name": "缺少ID"}]}, "non-empty id"),
+            ({"scenes": [{"id": "scene.x", "actions": {}}]}, "actions must be a list"),
+            ({"scenes": [{"id": "scene.x", "actions": ["bad"]}]}, "must be a mapping"),
+            ({"scenes": [{"id": "scene.x", "actions": [{"domain": "light", "entity_id": "light.x"}]}]}, "service is required"),
+            ({"scenes": [{"id": "scene.x", "actions": [{"service": "turn_on", "entity_id": "sofa"}]}]}, "requires domain"),
+            (
+                {
+                    "scenes": [
+                        {
+                            "id": "scene.x",
+                            "actions": [
+                                {
+                                    "domain": "light",
+                                    "service": "turn_on",
+                                    "entity_id": "light.x",
+                                    "match_keywords": "sofa",
+                                }
+                            ],
+                        }
+                    ]
+                },
+                "match_keywords must be a list",
+            ),
+            (
+                {
+                    "scenes": [
+                        {
+                            "id": "scene.x",
+                            "actions": [
+                                {
+                                    "domain": "light",
+                                    "service": "turn_on",
+                                    "entity_id": "light.x",
+                                    "data": [],
+                                }
+                            ],
+                        }
+                    ]
+                },
+                "data must be a mapping",
+            ),
+        ]
+        for patch_cfg, pattern in bad_cases:
+            with self.subTest(pattern=pattern):
+                cfg = deep_merge(base, patch_cfg)
+                with self.assertRaisesRegex(ValueError, pattern):
+                    validate_config(cfg)
+
+    def test_vision_partial_scene_preserves_leave_audit_toast(self) -> None:
+        cfg = deep_merge(
+            self.cfg,
+            {
+                "vision": {
+                    "rules": {
+                        "leave_audit": {
+                            "enabled": True,
+                            "check_entities": ["light.living_room_main"],
+                        }
+                    }
+                }
+            },
+        )
+        entities = [
+            {
+                "entity_id": SOFA_LIGHT_ID,
+                "state": "unavailable",
+                "attributes": {"friendly_name": "沙发  灯"},
+            },
+            {
+                "entity_id": "light.living_room_main",
+                "state": "on",
+                "attributes": {"friendly_name": "客厅主灯"},
+            },
+        ]
+        ctrl, sess = self._make_controller(cfg=cfg, entities=entities)
+        leave_trig = RuleTrigger(
+            rule_id="leave_debug",
+            title="离家联动",
+            reason="测试离家",
+            severity="info",
+            require_vlm=False,
+            vlm_prompt="",
+            speech="",
+            scene_id="scene.leave_home",
+        )
+        ctrl.vision._finalize_trigger(
+            leave_trig,
+            leave_trig.reason,
+            leave_trig.speech,
+            vlm_used=False,
+            vlm_confirmed=False,
+            degraded=False,
+        )
+        self.assertFalse(
+            any("/api/services/light/" in str(call.args[0]) for call in sess.post.call_args_list)
+        )
+        toast = ctrl.store.snapshot()["active_toast"]
+        self.assertIsNotNone(toast)
+        self.assertEqual(toast["severity"], "warning")
+        self.assertIn("离家防呆提醒", toast["title"])
+
+    def test_vision_quiet_hours_skips_auto_light_but_manual_still_runs(self) -> None:
+        ctrl, sess = self._make_controller(entities=self._default_entities("off"))
+        ctrl.set_arming_mode("away")
+        wh_trig = RuleTrigger(
+            rule_id="welcome_home",
+            title="客厅迎宾联动",
+            reason="深夜回家",
+            severity="info",
+            require_vlm=False,
+            vlm_prompt="",
+            speech="欢迎回家",
+            scene_id="scene.home_welcome",
+        )
+        with patch("ha.tools.is_quiet_now", return_value=True):
+            with self.assertLogs("ha.tools", level="INFO") as log_cap:
+                ctrl.vision._finalize_trigger(
+                    wh_trig,
+                    wh_trig.reason,
+                    wh_trig.speech,
+                    vlm_used=False,
+                    vlm_confirmed=False,
+                    degraded=False,
+                )
+            sess.post.assert_not_called()
+            snap = ctrl.store.snapshot()
+            self.assertEqual(snap["vision_status"]["arming_mode"], "home")
+            self.assertEqual(snap["active_scene"], "scene.home_welcome")
+            self.assertTrue(
+                any(
+                    "[scene]" in ln
+                    and "source=vision:welcome_home" in ln
+                    and "quiet_vision=true" in ln
+                    and "arming_mode=" in ln
+                    for ln in log_cap.output
+                )
+            )
+            self.assertTrue(any("静音时段" in ln for ln in log_cap.output))
+
+            for src in ("touch", "web", "voice"):
+                res = ctrl.trigger_scene("scene.home_welcome", source=src)
+                self.assertTrue(res["ok"])
+                self.assertFalse(res["partial"])
+        self.assertEqual(sess.post.call_count, 3)
+        self.assertEqual(sess.post.call_args[0][0], "http://192.168.9.28:8123/api/services/light/turn_on")
+
+    def test_scene_action_ignores_area_device_data_and_vision_privacy_skip(self) -> None:
+        cfg = deep_merge(self.cfg, {})
+        for sc in cfg["scenes"]:
+            if sc["id"] == "scene.home_welcome":
+                sc["actions"][0]["data"] = {
+                    "area_id": "living_room",
+                    "device_id": "device-1",
+                    "entity_id": "light.other",
+                    "brightness_pct": 80,
+                }
+        ctrl, sess = self._make_controller(cfg=cfg, entities=self._default_entities("off"))
+        res = ctrl.trigger_scene("scene.home_welcome", source="touch")
+        self.assertTrue(res["ok"])
+        payload = sess.post.call_args[1]["json"]
+        self.assertEqual(payload["entity_id"], SOFA_LIGHT_ID)
+        self.assertNotIn("area_id", payload)
+        self.assertNotIn("device_id", payload)
+        self.assertEqual(payload["brightness_pct"], 80)
+
+        ctrl2, sess2 = self._make_controller(cfg=cfg, entities=self._default_entities("off"))
+        ctrl2.store.set_active_scene("scene.leave_home")
+        ctrl2.tools.execute("device_set_privacy_mode", {"enabled": True})
+        wh_trig = RuleTrigger(
+            rule_id="welcome_home",
+            title="客厅迎宾联动",
+            reason="人员回家",
+            severity="info",
+            require_vlm=False,
+            vlm_prompt="",
+            speech="欢迎回家",
+            scene_id="scene.home_welcome",
+        )
+        ctrl2.vision._finalize_trigger(
+            wh_trig,
+            wh_trig.reason,
+            wh_trig.speech,
+            vlm_used=False,
+            vlm_confirmed=False,
+            degraded=False,
+        )
+        self.assertFalse(
+            any("/api/services/light/" in str(call.args[0]) for call in sess2.post.call_args_list)
+        )
+        self.assertEqual(ctrl2.store.snapshot()["active_scene"], "scene.leave_home")
 
 
 if __name__ == "__main__":

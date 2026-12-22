@@ -1144,8 +1144,8 @@ class WebAdminServer:
             return HTTPStatus.OK, {"ok": True, "rule_id": rid, "enabled": ctrl.rules.is_rule_enabled(rid)}
         if action == "trigger_scene":
             scene_id = str(body.get("scene_id") or "").strip()
-            if not scene_id:
-                return HTTPStatus.BAD_REQUEST, {"ok": False, "error": "scene_id is required"}
+            if not scene_id or not scene_id.startswith("scene."):
+                return HTTPStatus.BAD_REQUEST, {"ok": False, "error": "scene_id must start with 'scene.'"}
             res = ctrl.trigger_scene(scene_id, source="web")
             return HTTPStatus.OK, res
         if action == "refresh_ha":

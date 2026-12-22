@@ -74,7 +74,7 @@ def _scene_subtitle(
     eid = str(act.get("entity_id") or "").strip()
     entities = snap.get("entities") if isinstance(snap.get("entities"), dict) else {}
     ent = entities.get(eid) if eid else None
-    offline = isinstance(ent, dict) and str(ent.get("state", "")).strip().lower() == "unavailable"
+    offline = isinstance(ent, dict) and str(ent.get("state", "")).strip().lower() in ("unavailable", "unknown")
     action_txt = f"{verb}{label}(离线)" if offline else f"{verb}{label}"
 
     sid = str(sc.get("id") or "").strip()

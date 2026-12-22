@@ -1478,7 +1478,13 @@
     }));
     root.querySelectorAll("[data-sc-act-eid]").forEach((inp) => inp.addEventListener("input", () => {
       const [si, ai] = parsePair(inp.dataset.scActEid);
-      scenes[si].actions[ai].entity_id = inp.value.trim();
+      const eid = inp.value.trim();
+      const act = scenes[si].actions[ai];
+      act.entity_id = eid;
+      if (eid.includes(".")) {
+        const dom = eid.split(".", 1)[0].trim();
+        if (dom) act.domain = dom;
+      }
       markDirty();
     }));
     root.querySelectorAll("[data-sc-act-name]").forEach((inp) => inp.addEventListener("input", () => {
