@@ -89,7 +89,7 @@ http_call() {
   shift 3
   local code
   if ! code="$(curl -sS --max-time "$HTTP_TIMEOUT" -X "$method" -o "$out" -w '%{http_code}' \
-    "${AUTH_ARGS[@]+"${AUTH_ARGS[@]}"}" "$@" 2>"$TMP_DIR/curl.err")"; then
+    "${AUTH_ARGS[@]+"${AUTH_ARGS[@]}"}" "$@" "$url" 2>"$TMP_DIR/curl.err")"; then
     code="000"
   fi
   printf '%s' "$code"
@@ -248,7 +248,43 @@ fi
 SSH_OK=0
 ssh_out=""
 if ssh_out="$(ssh "${SSH_OPTS[@]}" "$TARGET_HOST" \
-  'echo --PS--; ps; echo --MEM--; grep MemAvailable /proc/meminfo; echo --TEMP--; cat /sys/class/thermal/thermal_zone0/temp 2>/dev/null || true' \
+  'echo --PIDS--;
+if [ -d /proc ]; then
+  for p in /proc/[0-9]*; do
+    [ -r "$p/cmdline" ] || continue
+    cmd="$(tr "\0" " " < "$p/cmdline" 2>/dev/null || true)"
+    set -- $cmd
+    [ "$#" -ge 2 ] || continue
+    case "${1##*/}" in
+      python*)
+        case "$cmd" in
+          *"/main.py"*|*" main.py"*) echo "${p##*/}" ;;
+        esac
+        ;;
+    esac
+  done
+elif ps -ef >/dev/null 2>&1; then
+  ps -ef | awk "\$8 ~ /(^|\/)python/ && \$0 ~ /main\.py/ { print \$2 }"
+else
+  ps | awk "/main\.py/ && !/awk/ { print \$1 }"
+fi
+echo --ZOMBIES--;
+if [ -d /proc ]; then
+  z=0
+  for p in /proc/[0-9]*; do
+    [ -r "$p/stat" ] || continue
+    IFS= read -r s < "$p/stat" 2>/dev/null || continue
+    s="${s##*) }"
+    case "$s" in Z\ *|Z) z=$((z + 1)) ;; esac
+  done
+  echo "$z"
+elif ps -ef >/dev/null 2>&1; then
+  ps -ef | awk "/defunct/ && !/awk/ { c++ } END { print c + 0 }"
+else
+  ps | awk "/defunct/ && !/awk/ { c++ } END { print c + 0 }"
+fi
+echo --MEM--; grep MemAvailable /proc/meminfo;
+echo --TEMP--; cat /sys/class/thermal/thermal_zone0/temp 2>/dev/null || true' \
   2>"$TMP_DIR/ssh.err")"; then
   SSH_OK=1
 else
@@ -258,9 +294,9 @@ fi
 
 if [[ "$SSH_OK" -eq 1 ]]; then
   pid_list="$(printf '%s\n' "$ssh_out" | awk '
-    /^--PS--$/ { inps=1; next }
-    /^--MEM--$/ { inps=0 }
-    inps && /main\.py/ && !/awk/ { print $1 }
+    /^--PIDS--$/ { inpids=1; next }
+    /^--ZOMBIES--$/ { inpids=0 }
+    inpids && /^[0-9]+$/ { print $1 }
   ' | tr '\n' ',' | sed 's/,$//')"
   mem_avail="$(printf '%s\n' "$ssh_out" | awk '/^MemAvailable:/ { print $2 " kB"; exit }')"
   temp_raw="$(printf '%s\n' "$ssh_out" | awk '/^--TEMP--$/ { getline; gsub(/[^0-9]/, ""); print; exit }')"
@@ -276,11 +312,9 @@ if [[ "$SSH_OK" -eq 1 ]]; then
   fi
 
   zombie_n="$(printf '%s\n' "$ssh_out" | awk '
-    /^--PS--$/ { inps=1; next }
-    /^--MEM--$/ { inps=0 }
-    inps && /defunct/ { c++ }
-    END { print c + 0 }
+    /^--ZOMBIES--$/ { getline; gsub(/[^0-9]/, ""); print ($0 == "" ? 0 : $0); exit }
   ')"
+  zombie_n="${zombie_n:-0}"
   if [[ "$zombie_n" == "0" ]]; then
     add_result PASS "SSH 无僵尸进程" "defunct=0"
   else

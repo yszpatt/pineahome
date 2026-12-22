@@ -336,6 +336,18 @@ class VisionPipelineAsyncTests(unittest.TestCase):
             [],
         )
 
+    def test_compute_loop_sleep_s_compensates_frame_elapsed(self) -> None:
+        # idle_fps=2 (500ms budget) on AX630C (~490ms work) should yield 10ms, not add 500ms.
+        self.assertAlmostEqual(VisionPipeline._compute_loop_sleep_s(2, 0.49), 0.01, places=6)
+        # Overrun (>500ms) clamps to 10ms yield floor to avoid busy-spin.
+        self.assertAlmostEqual(VisionPipeline._compute_loop_sleep_s(2, 0.60), 0.01, places=6)
+        # Normal fast frame subtracts elapsed time from target interval.
+        self.assertAlmostEqual(VisionPipeline._compute_loop_sleep_s(2, 0.20), 0.30, places=6)
+        # Thermal throttle (1 FPS) compensates processing time as well.
+        self.assertAlmostEqual(VisionPipeline._compute_loop_sleep_s(1, 0.49), 0.51, places=6)
+        # Safe bounds for invalid/edge inputs.
+        self.assertAlmostEqual(VisionPipeline._compute_loop_sleep_s(0, -0.5), 1.0, places=6)
+
 
 if __name__ == "__main__":
     unittest.main()

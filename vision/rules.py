@@ -6,7 +6,7 @@ from typing import Any
 PET_LABELS = frozenset({"cat", "dog", "pet"})
 PERSON_LABELS = frozenset({"person", "human"})
 _PERSON_CONFIRM_GAP_GRACE_S = 0.6
-_PERSON_FRAME_MAX_GAP_S = 1.5
+_PERSON_FRAME_MAX_GAP_S = 2.2
 
 
 @dataclass(frozen=True)

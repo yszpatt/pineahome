@@ -951,8 +951,15 @@ class VisionPipeline:
         with self._dedup_lock:
             self._inflight_keys.clear()
 
+    @staticmethod
+    def _compute_loop_sleep_s(target_fps: int, elapsed_s: float) -> float:
+        """Compute compensated loop wait so processing time is not double-counted."""
+        interval_s = 1.0 / max(1, int(target_fps))
+        return max(0.01, interval_s - max(0.0, float(elapsed_s)))
+
     def _loop(self) -> None:
         while not self._stop.is_set():
+            loop_start_mono = time.monotonic()
             snap = self.store.snapshot()
             self._privacy_transition(bool(snap["privacy_mode"]))
             if snap["privacy_mode"]:
@@ -1085,7 +1092,8 @@ class VisionPipeline:
 
             throttled = bool(snap["health"].get("throttled", False))
             target_fps = 1 if throttled else (self.active_fps if (person_present or pet_present) else self.idle_fps)
-            self._stop.wait(max(0.05, 1.0 / max(1, target_fps)))
+            elapsed_s = time.monotonic() - loop_start_mono
+            self._stop.wait(self._compute_loop_sleep_s(target_fps, elapsed_s))
 
     def context_snapshot(self) -> dict[str, Any]:
         """Return runtime vision context for Web API and diagnostics."""

@@ -605,6 +605,26 @@ class AutoLeaveHysteresisTests(unittest.TestCase):
         ret = eng3.evaluate(self.person, now=272.0, arming_mode="away")
         self.assertEqual([t.rule_id for t in ret], ["welcome_home"])
 
+    def test_person_frame_max_gap_tolerates_throttle_jitter_but_resets_long_gap(self) -> None:
+        # 1.6s frame gap (e.g., AX630C throttling to ~1 FPS + inference jitter) keeps candidate alive.
+        eng = SpatialRuleEngine(self.cfg)
+        eng.on_arming_mode_changed("away", now=0.0, source="manual")
+        self.assertEqual(eng.evaluate(self.person, now=25.0, arming_mode="away"), [])
+        self.assertEqual(eng.evaluate(self.person, now=26.6, arming_mode="away"), [])  # gap 1.6 <= 2.2
+        self.assertAlmostEqual(eng._person_candidate_since, 25.0, places=6)
+        # Total span 2.2s >= person_confirm_s(2.0s) confirms welcome_home.
+        trigs = eng.evaluate(self.person, now=27.2, arming_mode="away")
+        self.assertEqual([t.rule_id for t in trigs], ["welcome_home"])
+
+        # Gap > 2.2s (e.g. 2.5s or 35s) must reset _person_candidate_since.
+        eng2 = SpatialRuleEngine(self.cfg)
+        eng2.on_arming_mode_changed("away", now=0.0, source="manual")
+        self.assertEqual(eng2.evaluate(self.person, now=25.0, arming_mode="away"), [])
+        self.assertEqual(eng2.evaluate(self.person, now=27.5, arming_mode="away"), [])  # gap 2.5 > 2.2
+        self.assertAlmostEqual(eng2._person_candidate_since, 27.5, places=6)
+        self.assertEqual(eng2.evaluate(self.person, now=62.5, arming_mode="away"), [])  # gap 35.0 > 2.2
+        self.assertAlmostEqual(eng2._person_candidate_since, 62.5, places=6)
+
 
 if __name__ == "__main__":
     unittest.main()
