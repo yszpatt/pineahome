@@ -12,6 +12,7 @@ import logging
 from pathlib import Path
 import re
 import threading
+from typing import Any
 
 logger = logging.getLogger(__name__)
 
@@ -38,56 +39,195 @@ def _is_valid_wav_bytes(data: bytes | bytearray | None) -> bool:
     )
 
 
+def _is_valid_builtin_name(name: str) -> bool:
+    return (
+        bool(name)
+        and not name.startswith(".")
+        and ".." not in name
+        and bool(_SAFE_WAV_NAME_RE.match(name))
+    )
+
+
+def _allowed_voice_dirs(root: Path) -> tuple[Path, ...]:
+    dirs: list[Path] = []
+    seen: set[Path] = set()
+    for candidate_dir in (
+        root / "assets" / "voice",
+        APP_DIR / "assets" / "voice",
+        DEVICE_BUILTIN_VOICE_DIR,
+    ):
+        try:
+            resolved_dir = candidate_dir.resolve()
+        except OSError:
+            continue
+        if resolved_dir not in seen:
+            seen.add(resolved_dir)
+            dirs.append(resolved_dir)
+    return tuple(dirs)
+
+
+def _is_within_allowed_dirs(resolved: Path, allowed_dirs: tuple[Path, ...]) -> bool:
+    return any(allowed_dir in resolved.parents for allowed_dir in allowed_dirs)
+
+
+def _validate_wav_candidate(
+    candidate: Path,
+    allowed_dirs: tuple[Path, ...],
+) -> tuple[Path | None, bool]:
+    """Return ``(resolved_path, rejected)`` for a candidate WAV path.
+
+    ``rejected=True`` indicates the entry exists or is a symlink but violates
+    the ``.wav`` suffix, whitelist directory, or regular-file constraints.
+    """
+    try:
+        is_sym = candidate.is_symlink()
+        exists = candidate.exists()
+    except OSError:
+        return None, True
+    if not is_sym and not exists:
+        return None, False
+    try:
+        resolved = candidate.resolve(strict=True)
+    except OSError:
+        return None, is_sym
+    if (
+        candidate.suffix.lower() != ".wav"
+        or resolved.suffix.lower() != ".wav"
+        or not _is_within_allowed_dirs(resolved, allowed_dirs)
+        or not resolved.is_file()
+    ):
+        return None, True
+    return resolved, False
+
+
+def _has_unsafe_path_syntax(raw: str) -> bool:
+    if "\x00" in raw or "\\" in raw:
+        return True
+    path = Path(raw)
+    return ".." in path.parts or path.suffix.lower() != ".wav"
+
+
+def validate_voice_ref_spec(
+    voice_spec: Any,
+    *,
+    field_name: str = "voice_ref",
+    base_dir: Path | str | None = None,
+) -> None:
+    """Validate a configured voice reference spec against traversal and escapes."""
+    raw = str(voice_spec if voice_spec is not None else DEFAULT_VOICE_REF).strip()
+    if raw.lower() in _DISABLED_SPECS:
+        return
+
+    root = Path(base_dir) if base_dir is not None else APP_DIR
+    allowed_dirs = _allowed_voice_dirs(root)
+    if raw.lower().startswith("builtin:"):
+        name = raw.split(":", 1)[1].strip()
+        if not _is_valid_builtin_name(name):
+            raise ValueError(f"{field_name} contains invalid builtin voice name: {raw!r}")
+        for cand in (
+            root / "assets" / "voice" / name,
+            APP_DIR / "assets" / "voice" / name,
+            DEVICE_BUILTIN_VOICE_DIR / name,
+        ):
+            _, rejected = _validate_wav_candidate(cand, allowed_dirs)
+            if rejected:
+                raise ValueError(
+                    f"{field_name} resolves outside allowed voice directories or is not a valid .wav: {raw!r}"
+                )
+        return
+
+    if _has_unsafe_path_syntax(raw):
+        raise ValueError(f"{field_name} must be a safe .wav path inside allowed voice directories: {raw!r}")
+    path = Path(raw)
+    candidates = (path,) if path.is_absolute() else (root / path, APP_DIR / path)
+    has_allowed_candidate = False
+    for cand in candidates:
+        _, rejected = _validate_wav_candidate(cand, allowed_dirs)
+        if rejected:
+            raise ValueError(
+                f"{field_name} resolves outside allowed voice directories or is not a valid .wav: {raw!r}"
+            )
+        try:
+            cand_resolved = cand.resolve(strict=False)
+        except OSError:
+            continue
+        if cand_resolved.suffix.lower() == ".wav" and _is_within_allowed_dirs(
+            cand_resolved, allowed_dirs
+        ):
+            has_allowed_candidate = True
+    if not has_allowed_candidate:
+        raise ValueError(f"{field_name} must resolve inside allowed voice directories: {raw!r}")
+
+
 def resolve_reference_wav_path(
     voice_spec: str | None,
     *,
     base_dir: Path | str | None = None,
 ) -> Path | None:
-    """Resolve a voice spec (``builtin:<name>`` or path) to an existing WAV file."""
+    """Resolve a voice spec (``builtin:<name>`` or path) to a whitelisted WAV file."""
     raw = str(voice_spec if voice_spec is not None else DEFAULT_VOICE_REF).strip()
     if raw.lower() in _DISABLED_SPECS:
         return None
 
     root = Path(base_dir) if base_dir is not None else APP_DIR
+    allowed_dirs = _allowed_voice_dirs(root)
     if raw.lower().startswith("builtin:"):
         name = raw.split(":", 1)[1].strip()
-        if not name or not _SAFE_WAV_NAME_RE.match(name):
+        if not _is_valid_builtin_name(name):
             logger.warning("Rejected invalid builtin voice name: %r", raw)
             return None
-        candidates = (
+        primary_candidates = (
             root / "assets" / "voice" / name,
             APP_DIR / "assets" / "voice" / name,
             DEVICE_BUILTIN_VOICE_DIR / name,
+        )
+        for cand in primary_candidates:
+            resolved, rejected = _validate_wav_candidate(cand, allowed_dirs)
+            if rejected:
+                logger.warning("Rejected unsafe builtin voice candidate %s for %r", cand, raw)
+                return None
+            if resolved is not None:
+                return resolved
+        if name != DEFAULT_VOICE_FILE:
+            logger.warning(
+                "Unknown builtin voice %r not found; falling back to %s",
+                raw,
+                DEFAULT_VOICE_REF,
+            )
+        fallback_candidates = (
             root / "assets" / "voice" / DEFAULT_VOICE_FILE,
             APP_DIR / "assets" / "voice" / DEFAULT_VOICE_FILE,
+            DEVICE_BUILTIN_VOICE_DIR / DEFAULT_VOICE_FILE,
         )
-        for cand in candidates:
-            try:
-                if cand.is_file():
-                    return cand
-            except OSError:
-                continue
+        for cand in fallback_candidates:
+            resolved, rejected = _validate_wav_candidate(cand, allowed_dirs)
+            if rejected:
+                logger.warning("Rejected unsafe fallback voice candidate %s", cand)
+                return None
+            if resolved is not None:
+                return resolved
         return None
 
+    if _has_unsafe_path_syntax(raw):
+        logger.warning("Rejected unsafe reference voice path: %r", raw)
+        return None
     path = Path(raw)
-    if not path.is_absolute():
-        cand = root / path
+    candidates = (path,) if path.is_absolute() else (root / path, APP_DIR / path)
+    for cand in candidates:
+        resolved, rejected = _validate_wav_candidate(cand, allowed_dirs)
+        if rejected:
+            logger.warning("Rejected reference voice outside whitelist: %s", cand)
+            return None
+        if resolved is not None:
+            return resolved
+    if path.is_absolute():
         try:
-            if cand.is_file():
-                return cand
+            abs_resolved = path.resolve(strict=False)
+            if not _is_within_allowed_dirs(abs_resolved, allowed_dirs):
+                logger.warning("Rejected absolute reference voice outside whitelist: %r", raw)
         except OSError:
             pass
-        cand = APP_DIR / path
-        try:
-            if cand.is_file():
-                return cand
-        except OSError:
-            pass
-        return None
-    try:
-        return path if path.is_file() else None
-    except OSError:
-        return None
+    return None
 
 
 def load_reference_wav_bytes(
@@ -96,11 +236,17 @@ def load_reference_wav_bytes(
     base_dir: Path | str | None = None,
 ) -> bytes | None:
     """Load and validate a reference WAV file into a bounded in-memory cache."""
+    root = Path(base_dir) if base_dir is not None else APP_DIR
     path = resolve_reference_wav_path(voice_spec, base_dir=base_dir)
     if path is None:
         return None
     try:
-        resolved = path.resolve()
+        resolved = path.resolve(strict=True)
+        if resolved.suffix.lower() != ".wav" or not _is_within_allowed_dirs(
+            resolved, _allowed_voice_dirs(root)
+        ):
+            logger.warning("Rejected resolved reference voice outside whitelist: %s", resolved)
+            return None
         st = resolved.stat()
     except OSError as exc:
         logger.debug("Reference voice stat failed (%s): %s", path, exc)

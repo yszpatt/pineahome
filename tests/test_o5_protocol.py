@@ -8,6 +8,7 @@ import struct
 import sys
 import unittest
 from types import SimpleNamespace
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
@@ -288,6 +289,19 @@ class O5CodecTests(unittest.TestCase):
         self.assertAlmostEqual(vals[2], -16384, delta=2)
         rs = resample_pcm16(pcm, 16000, 24000)
         self.assertEqual(len(rs), 12)
+
+    def test_pcm16_to_float32_without_numpy_fallback_matches(self) -> None:
+        pcm = struct.pack("<4h", 0, 16384, -16384, 32767)
+        expected = pcm16_to_float32(pcm)
+        with patch.dict(sys.modules, {"numpy": None}):
+            fallback = pcm16_to_float32(pcm)
+        self.assertEqual(len(fallback), 16)
+        self.assertEqual(fallback, expected)
+        vals = struct.unpack("<4f", fallback)
+        self.assertAlmostEqual(vals[0], 0.0)
+        self.assertAlmostEqual(vals[1], 0.5)
+        self.assertAlmostEqual(vals[2], -0.5)
+        self.assertAlmostEqual(vals[3], 32767.0 / 32768.0, places=6)
 
     def test_parse_queue_created_text_audio_states_tool_error_close(self) -> None:
         codec = O5ProtocolCodec("5")

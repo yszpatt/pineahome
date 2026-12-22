@@ -104,7 +104,8 @@ fi
 
 # 2. 合并 SSH 只读检查: amixer / /dev/snd 占用 / 工具路径 / 远端音频
 ssh_out=""
-if ssh_out="$(ssh "${SSH_OPTS[@]}" "$TARGET_HOST" "bash -s -- '${REMOTE_DIR}'" <<'SH' 2>/dev/null
+remote_dir_q="$(printf '%q' "${REMOTE_DIR}")"
+if ssh_out="$(ssh "${SSH_OPTS[@]}" "$TARGET_HOST" "bash -s -- ${remote_dir_q}" <<'SH' 2>/dev/null
 remote_dir="$1"
 echo --AMIXER--
 for ctrl in 'DAC MUTE' 'TX LEFT DIG GAIN' 'TX RIGHT DIG GAIN' 'ADC MUTE' 'RX LEFT DIG GAIN' 'RX RIGHT DIG GAIN'; do
@@ -195,20 +196,37 @@ def redact(text):
     msg = re.sub(r'(?i)\b(Signature(?:-Input)?\s*[=:]\s*)[^\s,;]+', r'\1***', msg)
     return msg[:160]
 
+def _close_sock(s):
+    if s is None:
+        return
+    try:
+        s.close()
+    except OSError:
+        pass
+
 def open_https_ipv4(host, port, timeout_s):
     conn = http.client.HTTPSConnection(host, port, timeout=timeout_s)
+    sock = None
     try:
         infos = socket.getaddrinfo(host, port, socket.AF_INET, socket.SOCK_STREAM)
         if infos:
             sock = socket.create_connection(infos[0][4], timeout=timeout_s)
             conn.sock = ssl.create_default_context().wrap_socket(sock, server_hostname=host)
+            sock = None
+    except TimeoutError:
+        _close_sock(sock)
+        _close_sock(getattr(conn, 'sock', None))
+        conn.sock = None
+        raise
     except OSError:
-        if getattr(conn, 'sock', None) is not None:
-            try:
-                conn.sock.close()
-            except OSError:
-                pass
-            conn.sock = None
+        _close_sock(sock)
+        _close_sock(getattr(conn, 'sock', None))
+        conn.sock = None
+    except BaseException:
+        _close_sock(sock)
+        _close_sock(getattr(conn, 'sock', None))
+        conn.sock = None
+        raise
     return conn
 
 try:
@@ -248,7 +266,9 @@ try:
             data = json.loads(resp.read().decode('utf-8'))
             out['models_ms'] = round((time.monotonic() - t0) * 1000.0, 1)
             break
-        except (TimeoutError, ConnectionError, OSError):
+        except TimeoutError:
+            raise
+        except (ConnectionError, OSError):
             if attempt == 0:
                 continue
             raise
@@ -345,7 +365,9 @@ try:
                     out['error'] = 'voxcpm_server_error'
                     break
             break
-        except (TimeoutError, ConnectionError, OSError):
+        except TimeoutError:
+            raise
+        except (ConnectionError, OSError):
             if attempt == 0:
                 continue
             raise

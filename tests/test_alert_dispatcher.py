@@ -10,7 +10,7 @@ from unittest.mock import MagicMock
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from config import APP_DIR, deep_merge, load_config
-from core.alert_dispatcher import AlertDispatcher, is_quiet_now
+from core.alert_dispatcher import AlertDispatcher, AsyncTTSWorker, is_quiet_now
 from core.state_store import StateStore
 from vision.event_store import VisionEventStore
 
@@ -274,8 +274,84 @@ class AlertDispatcherTests(unittest.TestCase):
         finally:
             release.set()
             dispatcher.close(timeout=2.0)
-        arbiter.cancel_playback.assert_any_call()
+        arbiter.cancel_playback.assert_any_call(only_if_below="alert")
+        arbiter.cancel_playback.assert_called_once_with(only_if_below="alert")
         self.assertFalse(dispatcher.tts_stats()["thread_alive"])
+
+    def test_async_tts_dedup_key_includes_text_for_same_prompt_id(self) -> None:
+        entered = threading.Event()
+        release = threading.Event()
+        calls: list[str] = []
+        calls_lock = threading.Lock()
+
+        def _speak(text: str, priority: str = "normal", prompt_id: str = ""):
+            with calls_lock:
+                calls.append(text)
+            if text == "第一条":
+                entered.set()
+                release.wait(timeout=3.0)
+            return {"ok": True}
+
+        tts = MagicMock()
+        tts.speak.side_effect = _speak
+        worker = AsyncTTSWorker(lambda: tts, maxsize=4)
+        try:
+            self.assertTrue(worker.enqueue("第一条", priority="normal", prompt_id="p1"))
+            self.assertTrue(entered.wait(timeout=1.5))
+            self.assertFalse(worker.enqueue("第一条", priority="normal", prompt_id="p1"))
+            self.assertTrue(worker.enqueue("第二条", priority="normal", prompt_id="p1"))
+            stats = worker.stats()
+            self.assertEqual(stats["deduped"], 1)
+            self.assertEqual(stats["queued"], 1)
+            release.set()
+            self.assertTrue(worker.wait_idle(timeout=2.0))
+            with calls_lock:
+                self.assertEqual(calls, ["第一条", "第二条"])
+        finally:
+            release.set()
+            worker.stop(timeout=2.0)
+        self.assertFalse(worker.stats()["thread_alive"])
+
+    def test_async_tts_stop_cancels_only_when_playback_active(self) -> None:
+        arbiter = MagicMock()
+        tts = MagicMock()
+        tts.audio = MagicMock()
+        tts.audio.arbiter = arbiter
+        tts._duplex_active = lambda: False
+
+        idle_worker = AsyncTTSWorker(lambda: tts)
+        idle_worker.stop(timeout=1.0)
+        arbiter.cancel_playback.assert_not_called()
+
+        entered = threading.Event()
+        release = threading.Event()
+
+        def _speak(text: str, priority: str = "normal", prompt_id: str = ""):
+            entered.set()
+            release.wait(timeout=3.0)
+            return {"ok": True}
+
+        tts.speak.side_effect = _speak
+        active_worker = AsyncTTSWorker(lambda: tts)
+        stopper: threading.Thread | None = None
+        try:
+            self.assertTrue(active_worker.enqueue("播放中", priority="normal"))
+            self.assertTrue(entered.wait(timeout=1.5))
+            stopper = threading.Thread(target=active_worker.stop, kwargs={"timeout": 2.0})
+            stopper.start()
+            deadline = time.monotonic() + 1.5
+            while time.monotonic() < deadline and not arbiter.cancel_playback.called:
+                time.sleep(0.01)
+            self.assertTrue(arbiter.cancel_playback.called)
+            release.set()
+            stopper.join(timeout=2.0)
+            arbiter.cancel_playback.assert_called_once_with()
+        finally:
+            release.set()
+            active_worker.stop(timeout=2.0)
+            if stopper is not None:
+                stopper.join(timeout=1.0)
+        self.assertFalse(active_worker.stats()["thread_alive"])
 
 
 if __name__ == "__main__":

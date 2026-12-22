@@ -642,6 +642,68 @@ class VisionPipelineAsyncTests(unittest.TestCase):
             pipe.stop()
             dispatcher.close(timeout=2.0)
 
+    def test_clear_stale_warning_summary_does_not_clobber_newer_rule_summary(self) -> None:
+        vlm = SlowFakeVLM(delay=0.01)
+        pipe, store, _bus = self._make_pipeline(vlm)
+
+        warn_version = pipe._update_vision_summary(
+            "auto_leave_warning", last_summary="将于 60 秒后自动切换离家模式"
+        )
+        pipe._update_vision_summary("fall_guard", last_summary="疑似跌倒看护告警")
+
+        # Stale precomputed version must not clear a newer rule summary.
+        self.assertFalse(
+            pipe.clear_stale_warning_summary(reason="stream_gap", expected_version=warn_version)
+        )
+        self.assertEqual(store.snapshot()["vision_status"]["last_summary"], "疑似跌倒看护告警")
+
+        # Even unconditional clears must respect the newer owner.
+        self.assertFalse(pipe.clear_stale_warning_summary(reason="stream_gap"))
+        self.assertEqual(store.snapshot()["vision_status"]["last_summary"], "疑似跌倒看护告警")
+        self.assertEqual(pipe._last_summary_rule_id, "fall_guard")
+
+        pipe._update_vision_summary("auto_leave", last_summary="已自动切换离家模式")
+        self.assertFalse(pipe.clear_stale_warning_summary(reason="activity"))
+        self.assertEqual(store.snapshot()["vision_status"]["last_summary"], "已自动切换离家模式")
+
+        # Genuine stale auto_leave_warning summaries still clear.
+        pipe._update_vision_summary(
+            "auto_leave_warning", last_summary="将于 30 秒后自动切换离家模式"
+        )
+        self.assertTrue(pipe.clear_stale_warning_summary(reason="activity"))
+        self.assertEqual(store.snapshot()["vision_status"]["last_summary"], "")
+        self.assertEqual(pipe._last_summary_rule_id, "")
+
+    def test_clear_stale_warning_summary_concurrent_new_rule_write_is_preserved(self) -> None:
+        vlm = SlowFakeVLM(delay=0.01)
+        pipe, store, _bus = self._make_pipeline(vlm)
+        for i in range(20):
+            pipe._update_vision_summary(
+                "auto_leave_warning", last_summary="将于 30 秒后自动切换离家模式"
+            )
+            barrier = threading.Barrier(2)
+
+            def _clear() -> None:
+                barrier.wait(timeout=2.0)
+                pipe.clear_stale_warning_summary(reason="stream_gap")
+
+            def _write() -> None:
+                barrier.wait(timeout=2.0)
+                pipe._update_vision_summary(
+                    "fall_guard", last_summary=f"并发跌倒告警-{i}"
+                )
+
+            t_clear = threading.Thread(target=_clear)
+            t_write = threading.Thread(target=_write)
+            t_clear.start()
+            t_write.start()
+            t_clear.join(timeout=2.0)
+            t_write.join(timeout=2.0)
+            self.assertEqual(
+                store.snapshot()["vision_status"]["last_summary"], f"并发跌倒告警-{i}"
+            )
+            self.assertEqual(pipe._last_summary_rule_id, "fall_guard")
+
 
 if __name__ == "__main__":
     unittest.main()

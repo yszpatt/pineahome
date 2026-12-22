@@ -335,6 +335,71 @@ def _coerce_bool(val: Any, default: bool = True) -> bool:
     return default if val is None else bool(val)
 
 
+class LegacyVADTracker:
+    """Adaptive RMS-dB VAD that tracks quiet ambient noise without barge-in poisoning."""
+
+    def __init__(
+        self,
+        *,
+        silence_threshold_db: float = -42.0,
+        silence_stop_s: float = 1.2,
+        start_ts: float = 0.0,
+        min_speech_s: float = 0.35,
+        max_floor_samples: int = 24,
+    ) -> None:
+        self.silence_threshold_db = float(silence_threshold_db)
+        self.silence_stop_s = float(silence_stop_s)
+        self.min_speech_s = float(min_speech_s)
+        self.max_floor_samples = max(4, int(max_floor_samples))
+        self.floor_sample_cap_db = min(-28.0, self.silence_threshold_db + 4.5)
+        self.max_eff_threshold_db = max(
+            self.silence_threshold_db,
+            min(-32.0, self.silence_threshold_db + 9.0),
+        )
+        self.floor_samples: list[float] = []
+        self.speech_seen = False
+        self.speech_start_ts = float(start_ts)
+        self.last_voice_ts = float(start_ts)
+        self.active_streak = 0
+        self.eff_threshold_db = self.silence_threshold_db
+
+    def current_threshold_db(self) -> float:
+        if len(self.floor_samples) < 2:
+            return self.silence_threshold_db
+        ordered = sorted(self.floor_samples)
+        ambient_db = ordered[len(ordered) // 4]
+        return max(
+            self.silence_threshold_db,
+            min(self.max_eff_threshold_db, ambient_db + 4.5),
+        )
+
+    def update(self, db: float, now: float) -> bool:
+        """Feed one RMS-dB window and return True when trailing silence ends the utterance."""
+        val = float(db)
+        cur_thresh = self.current_threshold_db()
+        if val <= self.floor_sample_cap_db and (len(self.floor_samples) < 2 or val <= cur_thresh):
+            self.floor_samples.append(val)
+            if len(self.floor_samples) > self.max_floor_samples:
+                del self.floor_samples[0]
+
+        eff_threshold = self.current_threshold_db()
+        self.eff_threshold_db = eff_threshold
+        if val > eff_threshold:
+            self.active_streak += 1
+            self.last_voice_ts = now
+            if not self.speech_seen and (self.active_streak >= 2 or val > eff_threshold + 6.0):
+                self.speech_seen = True
+                self.speech_start_ts = now
+            return False
+
+        self.active_streak = 0
+        return (
+            self.speech_seen
+            and (now - self.speech_start_ts) >= self.min_speech_s
+            and (now - self.last_voice_ts) >= self.silence_stop_s
+        )
+
+
 class AudioManager:
     """Mutually-exclusive audio recorder and GIL-safe aplay playback manager."""
 
@@ -658,12 +723,12 @@ class AudioManager:
 
                 chunks: list[bytes] = []
                 vad_buf = bytearray()
-                floor_samples: list[float] = []
                 start_ts = time.monotonic()
-                speech_seen = False
-                speech_start_ts = start_ts
-                last_voice_ts = start_ts
-                active_streak = 0
+                vad = LegacyVADTracker(
+                    silence_threshold_db=self.silence_threshold_db,
+                    silence_stop_s=self.silence_stop_s,
+                    start_ts=start_ts,
+                )
 
                 while (time.monotonic() - start_ts) < self.record_max_s:
                     if cancel_event is not None and cancel_event.is_set():
@@ -680,33 +745,8 @@ class AudioManager:
                         now = time.monotonic()
                         if on_level is not None:
                             on_level(db)
-                        if len(floor_samples) < 3:
-                            floor_samples.append(db)
-                        if len(floor_samples) >= 2:
-                            sorted_floor = sorted(floor_samples)
-                            ambient_db = sorted_floor[len(sorted_floor) // 2]
-                            eff_threshold = max(
-                                self.silence_threshold_db,
-                                min(-26.0, ambient_db + 4.5),
-                            )
-                        else:
-                            eff_threshold = self.silence_threshold_db
-                        if db > eff_threshold:
-                            active_streak += 1
-                            last_voice_ts = now
-                            if not speech_seen and (
-                                active_streak >= 2 or db > eff_threshold + 6.0
-                            ):
-                                speech_seen = True
-                                speech_start_ts = now
-                        else:
-                            active_streak = 0
-                            if (
-                                speech_seen
-                                and (now - speech_start_ts) >= 0.35
-                                and (now - last_voice_ts) >= self.silence_stop_s
-                            ):
-                                break
+                        if vad.update(db, now):
+                            break
 
                 try:
                     rec.finish()

@@ -130,6 +130,7 @@ class VisionPipeline:
         )
         self._summary_lock = threading.Lock()
         self._last_summary_rule_id = ""
+        self._summary_version = 0
 
         self.bus.subscribe("device.privacy_changed", self._on_privacy_event)
         self.bus.subscribe("scene.triggered", self._on_scene_triggered)
@@ -218,16 +219,33 @@ class VisionPipeline:
             disp_idle = bool(disp_wait(timeout=max(0.0, deadline - time.monotonic())))
         return bool(local_idle and disp_idle)
 
-    def _set_last_summary_owner(self, rule_id: str) -> None:
+    def _set_last_summary_owner(self, rule_id: str) -> int:
         with self._summary_lock:
             self._last_summary_rule_id = str(rule_id or "").strip()
+            self._summary_version += 1
+            return self._summary_version
 
-    def clear_stale_warning_summary(self, *, reason: str = "") -> bool:
-        """Clear stale auto_leave_warning text once countdown resets or exits warning window."""
-        should_clear = False
+    def _update_vision_summary(self, rule_id: str, **updates: Any) -> int:
+        """Atomically record summary owner, version, and StateStore vision summary fields."""
         with self._summary_lock:
+            self._last_summary_rule_id = str(rule_id or "").strip()
+            self._summary_version += 1
+            version = self._summary_version
+            self.store.update_vision(**updates)
+            return version
+
+    def clear_stale_warning_summary(
+        self,
+        *,
+        reason: str = "",
+        expected_version: int | None = None,
+    ) -> bool:
+        """Clear stale auto_leave_warning text atomically without clobbering newer summaries."""
+        with self._summary_lock:
+            if expected_version is not None and self._summary_version != expected_version:
+                return False
+            should_clear = False
             if self._last_summary_rule_id == "auto_leave_warning":
-                self._last_summary_rule_id = ""
                 should_clear = True
             elif self._last_summary_rule_id == "":
                 try:
@@ -238,9 +256,11 @@ class VisionPipeline:
                     cur = ""
                 if "将自动切换离家模式" in cur or "即将自动离家" in cur:
                     should_clear = True
-        if not should_clear:
-            return False
-        self.store.update_vision(last_summary="")
+            if not should_clear:
+                return False
+            self._last_summary_rule_id = ""
+            self._summary_version += 1
+            self.store.update_vision(last_summary="")
         logger.debug("Cleared stale auto_leave_warning summary (reason=%s)", reason or "reset")
         return True
 
@@ -306,8 +326,7 @@ class VisionPipeline:
             return []
         names = "、".join(item["name"] for item in forgotten[:4])
         msg = f"离家巡检发现尚未关闭：{names}"
-        self._set_last_summary_owner("leave_audit")
-        self.store.update_vision(last_summary=msg, last_event_ts=time.time())
+        self._update_vision_summary("leave_audit", last_summary=msg, last_event_ts=time.time())
         dispatch_speech = "" if silent else msg
         if self.dispatcher is not None:
             self._dispatch_alert(
@@ -382,8 +401,8 @@ class VisionPipeline:
             except Exception as exc:
                 self._cam = None
                 self._detector_mode = "unavailable"
-                self._set_last_summary_owner("")
-                self.store.update_vision(
+                self._update_vision_summary(
+                    "",
                     active=False,
                     mode="error",
                     last_summary=f"相机不可用: {exc}",
@@ -765,8 +784,8 @@ class VisionPipeline:
             if not isinstance(trig, RuleTrigger):
                 return
             if not decision.degraded and not decision.confirmed:
-                self._set_last_summary_owner("")
-                self.store.update_vision(
+                self._update_vision_summary(
+                    "",
                     last_summary=f"VLM 复核排除: {decision.summary}",
                     last_vlm_summary=decision.summary,
                     last_event_ts=time.time(),
@@ -791,8 +810,8 @@ class VisionPipeline:
 
     def _finalize_qa(self, task: dict[str, Any], decision: VLMDecision, arming_mode: str) -> None:
         now = time.time()
-        self._set_last_summary_owner("")
-        self.store.update_vision(
+        self._update_vision_summary(
+            "",
             last_summary=decision.summary,
             last_vlm_summary=decision.summary,
             last_event_ts=now,
@@ -824,8 +843,8 @@ class VisionPipeline:
         arming_mode: str,
     ) -> None:
         now = time.time()
-        self._set_last_summary_owner("")
-        self.store.update_vision(
+        self._update_vision_summary(
+            "",
             last_summary=decision.summary,
             last_vlm_summary=decision.summary,
             last_event_ts=now,
@@ -864,8 +883,7 @@ class VisionPipeline:
         }
         if vlm_used:
             updates["last_vlm_summary"] = summary
-        self._set_last_summary_owner(trig.rule_id)
-        self.store.update_vision(**updates)
+        self._update_vision_summary(trig.rule_id, **updates)
         arming_mode = self._current_arming_mode()
         prompt_id = str(getattr(trig, "prompt_id", "") or trig.rule_id or "").strip()
         if self.dispatcher is not None:

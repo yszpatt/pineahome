@@ -86,20 +86,37 @@ host = parts.hostname or "api.modelbest.cn"
 port = parts.port or 443
 target = parts.path or "/v1/audio/speech"
 
+def _close_sock(s):
+    if s is None:
+        return
+    try:
+        s.close()
+    except OSError:
+        pass
+
 def _open_https_ipv4(timeout_sec):
     conn = http.client.HTTPSConnection(host, port, timeout=timeout_sec)
+    sock = None
     try:
         infos = socket.getaddrinfo(host, port, socket.AF_INET, socket.SOCK_STREAM)
         if infos:
             sock = socket.create_connection(infos[0][4], timeout=timeout_sec)
             conn.sock = ssl.create_default_context().wrap_socket(sock, server_hostname=host)
+            sock = None
+    except TimeoutError:
+        _close_sock(sock)
+        _close_sock(getattr(conn, "sock", None))
+        conn.sock = None
+        raise
     except OSError:
-        if getattr(conn, "sock", None) is not None:
-            try:
-                conn.sock.close()
-            except OSError:
-                pass
-            conn.sock = None
+        _close_sock(sock)
+        _close_sock(getattr(conn, "sock", None))
+        conn.sock = None
+    except BaseException:
+        _close_sock(sock)
+        _close_sock(getattr(conn, "sock", None))
+        conn.sock = None
+        raise
     return conn
 
 def _redact(exc):
@@ -174,7 +191,10 @@ for item in items:
             }, ensure_ascii=False), flush=True)
             last_exc = None
             break
-        except (TimeoutError, ConnectionError, OSError) as exc:
+        except TimeoutError as exc:
+            last_exc = exc
+            break
+        except (ConnectionError, OSError) as exc:
             last_exc = exc
             if attempt == 0:
                 continue

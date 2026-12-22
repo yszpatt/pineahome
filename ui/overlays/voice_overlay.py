@@ -71,12 +71,17 @@ def render_voice_overlay(
             "Audio",
             "实时对话",
         )
-        if (
+        is_recognition_err = bool(err_msg) and any(
+            tok in err_msg for tok in recognition_tokens
+        )
+        if is_realtime:
+            phase_lbl = "未能听清" if is_recognition_err else "对话连接异常"
+        elif (
             err_msg
             and any(tok in err_msg for tok in service_tokens)
-            and not any(tok in err_msg for tok in recognition_tokens)
+            and not is_recognition_err
         ):
-            phase_lbl = "对话连接异常" if is_realtime else "语音服务异常"
+            phase_lbl = "语音服务异常"
     elif is_degraded and phase != "degraded":
         phase_lbl = "实时已降级 · 本地语音"
     accent = (

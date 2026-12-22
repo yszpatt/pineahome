@@ -12,6 +12,7 @@ import yaml
 
 from core.modelbest_auth import DEFAULT_MODELBEST_CFG_DIR, is_bound
 from core.o5_protocol import O5_MODE_ALIASES, normalize_o5_mode
+from voice.voice_ref import validate_voice_ref_spec
 
 APP_DIR = Path(__file__).resolve().parent
 DEFAULT_PICOCLAW_DIR = Path("/root/.picoclaw")
@@ -621,7 +622,7 @@ def _apply_env_overrides(cfg: dict[str, Any]) -> dict[str, Any]:
     return cfg
 
 
-def validate_config(cfg: dict[str, Any]) -> list[str]:
+def validate_config(cfg: dict[str, Any], *, base_dir: Path | str | None = None) -> list[str]:
     """Validate structural invariants and return non-fatal warnings."""
     warnings: list[str] = []
     ha_cfg = cfg.get("home_assistant", {})
@@ -714,6 +715,12 @@ def validate_config(cfg: dict[str, Any]) -> list[str]:
         if g_mode not in VALID_GUARD_PROMPT_MODES:
             raise ValueError(
                 f"voice.guard_prompt_mode must be one of {sorted(VALID_GUARD_PROMPT_MODES)}"
+            )
+        if "tts_ref_audio" in voice_cfg and voice_cfg.get("tts_ref_audio") is not None:
+            validate_voice_ref_spec(
+                voice_cfg.get("tts_ref_audio"),
+                field_name="voice.tts_ref_audio",
+                base_dir=base_dir,
             )
         duplex_cfg = voice_cfg.get("duplex")
         if duplex_cfg is not None:
@@ -1000,6 +1007,12 @@ def validate_config(cfg: dict[str, Any]) -> list[str]:
                 raise ValueError(
                     f"ai.realtime.audio_output_format must be one of {sorted(VALID_AUDIO_OUTPUT_FORMATS)}"
                 )
+            if "voice" in rt_cfg and rt_cfg.get("voice") is not None:
+                validate_voice_ref_spec(
+                    rt_cfg.get("voice"),
+                    field_name="ai.realtime.voice",
+                    base_dir=base_dir,
+                )
             echo_mode = str(rt_cfg.get("echo_mode", "auto")).strip().lower()
             if echo_mode not in VALID_ECHO_MODES:
                 raise ValueError(
@@ -1177,7 +1190,7 @@ def load_config(
 
     pico_path = Path(picoclaw_dir) if picoclaw_dir is not None else None
     _apply_picoclaw_fallback(merged, pico_path)
-    validate_config(merged)
+    validate_config(merged, base_dir=root)
     return merged
 
 
@@ -1359,7 +1372,7 @@ def save_local_config(
     _apply_modelbest_binding(effective, mb_path)
     pico_path = Path(picoclaw_dir) if picoclaw_dir is not None else None
     _apply_picoclaw_fallback(effective, pico_path)
-    warnings = validate_config(effective)
+    warnings = validate_config(effective, base_dir=root)
 
     yaml_text = yaml.safe_dump(local_payload, allow_unicode=True, sort_keys=False)
     tmp_path: Path | None = None

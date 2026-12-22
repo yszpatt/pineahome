@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime
+import hashlib
 import logging
 import threading
 import time
@@ -167,7 +168,8 @@ class AsyncTTSWorker:
         if prio != "alert" and _is_duplex_active(tts):
             return False
 
-        dedup_key = f"{prio}:{pid}" if pid else f"{prio}:{txt}"
+        text_digest = hashlib.sha256(txt.encode("utf-8")).hexdigest()[:16]
+        dedup_key = f"{prio}:{pid}:{text_digest}" if pid else f"{prio}:{text_digest}"
         job = _TTSJob(text=txt, priority=prio, prompt_id=pid, dedup_key=dedup_key)
         should_preempt = False
 
@@ -251,13 +253,15 @@ class AsyncTTSWorker:
             return not self._queue and not self._active
 
     def stop(self, timeout: float = 2.0) -> None:
-        """Stop background worker cleanly, cancelling active playback if possible."""
+        """Stop background worker cleanly, cancelling active playback only if one is running."""
         with self._cond:
+            had_active = bool(self._active)
             self._closed = True
             self._queue.clear()
             thread = self._thread
             self._cond.notify_all()
-        _cancel_arbiter_playback(self._tts_getter())
+        if had_active:
+            _cancel_arbiter_playback(self._tts_getter())
         if thread is not None and thread.is_alive() and thread is not threading.current_thread():
             thread.join(timeout=max(0.0, float(timeout)))
         with self._cond:

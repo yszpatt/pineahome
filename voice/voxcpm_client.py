@@ -568,6 +568,15 @@ class VoxCPMClient:
                 deadline=deadline,
             )
 
+    @staticmethod
+    def _close_sock_quietly(sock: Any) -> None:
+        if sock is None:
+            return
+        try:
+            sock.close()
+        except OSError:
+            pass
+
     def _post_with_http_client(
         self,
         url: str,
@@ -589,6 +598,7 @@ class VoxCPMClient:
             port = parts.port or 443
             conn = http.client.HTTPSConnection(parts.hostname, port, timeout=timeout_s)
             if ":" not in parts.hostname:
+                raw_sock: Any = None
                 try:
                     ipv4_infos = socket.getaddrinfo(
                         parts.hostname, port, socket.AF_INET, socket.SOCK_STREAM
@@ -601,13 +611,21 @@ class VoxCPMClient:
                         conn.sock = ctx.wrap_socket(
                             raw_sock, server_hostname=parts.hostname
                         )
+                        raw_sock = None
+                except TimeoutError:
+                    self._close_sock_quietly(raw_sock)
+                    self._close_sock_quietly(getattr(conn, "sock", None))
+                    conn.sock = None
+                    raise
                 except OSError:
-                    if getattr(conn, "sock", None) is not None:
-                        try:
-                            conn.sock.close()
-                        except OSError:
-                            pass
-                        conn.sock = None
+                    self._close_sock_quietly(raw_sock)
+                    self._close_sock_quietly(getattr(conn, "sock", None))
+                    conn.sock = None
+                except BaseException:
+                    self._close_sock_quietly(raw_sock)
+                    self._close_sock_quietly(getattr(conn, "sock", None))
+                    conn.sock = None
+                    raise
         else:
             conn = http.client.HTTPConnection(parts.hostname, parts.port or 80, timeout=timeout_s)
         try:
@@ -683,23 +701,33 @@ class VoxCPMClient:
         first_chunk_ms = 0.0
         usage: dict[str, Any] = {}
         for attempt in range(2):
+            attempt_timeout = (
+                eff_timeout
+                if attempt == 0
+                else min(eff_timeout, max(1.0, (t0 + eff_timeout) - time.monotonic()))
+            )
             try:
                 if self.session is not None:
                     raw_wav, first_chunk_ms, usage = self._post_with_session(
-                        req_url, body, headers, eff_timeout, t0
+                        req_url, body, headers, attempt_timeout, t0
                     )
                 elif self.opener is not None:
                     raw_wav, first_chunk_ms, usage = self._post_with_opener(
-                        req_url, body, headers, eff_timeout, t0
+                        req_url, body, headers, attempt_timeout, t0
                     )
                 else:
                     raw_wav, first_chunk_ms, usage = self._post_with_http_client(
-                        req_url, body, headers, eff_timeout, t0
+                        req_url, body, headers, attempt_timeout, t0
                     )
                 break
             except VoxCPMError:
                 raise
-            except (TimeoutError, ConnectionError, OSError) as exc:
+            except TimeoutError as exc:
+                raise VoxCPMError(
+                    redact_secret_text(f"VoxCPM2 request timed out: {exc}", self.api_key),
+                    code="timeout",
+                ) from exc
+            except (ConnectionError, OSError) as exc:
                 remaining = (t0 + eff_timeout) - time.monotonic()
                 if attempt == 0 and remaining >= 1.0:
                     logger.warning(

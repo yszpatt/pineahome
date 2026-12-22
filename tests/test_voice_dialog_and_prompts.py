@@ -13,7 +13,7 @@ import threading
 import time
 from types import SimpleNamespace
 import unittest
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
@@ -892,6 +892,139 @@ class VoiceRefAndDiagnosticsRegressionTests(unittest.TestCase):
         self.assertIsNone(build_o5_tts_prompt_audio(b"not-a-wav"))
         self.assertIsNone(build_voxcpm_ref_audio_uri(b"not-a-wav"))
 
+    def test_voice_ref_rejects_traversal_absolute_nonwav_and_symlink_escape(self) -> None:
+        from voice.voice_ref import resolve_reference_wav_path, validate_voice_ref_spec
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            voice_dir = root / "assets" / "voice"
+            voice_dir.mkdir(parents=True)
+            ok_wav = voice_dir / "ok.wav"
+            ok_wav.write_bytes(b"RIFF\x00\x00\x00\x00WAVEfmt ")
+            secret = root / "secret.wav"
+            secret.write_bytes(b"RIFF\x00\x00\x00\x00WAVEfmt ")
+            outside = root / "outside.wav"
+            outside.write_bytes(b"RIFF\x00\x00\x00\x00WAVEfmt ")
+            note = voice_dir / "note.txt"
+            note.write_text("not a wav", encoding="utf-8")
+            escape_link = voice_dir / "escape.wav"
+            escape_link.symlink_to(outside)
+
+            self.assertEqual(
+                resolve_reference_wav_path("assets/voice/ok.wav", base_dir=root),
+                ok_wav.resolve(),
+            )
+            validate_voice_ref_spec("assets/voice/ok.wav", base_dir=root)
+            validate_voice_ref_spec(str(ok_wav), base_dir=root)
+
+            rejected_specs = (
+                "../secret.wav",
+                "assets/voice/../../secret.wav",
+                str(outside),
+                "assets/voice/note.txt",
+                str(note),
+                "builtin:../secret.wav",
+                "builtin:note.txt",
+                "assets/voice/escape.wav",
+            )
+            for spec in rejected_specs:
+                with self.subTest(spec=spec):
+                    self.assertIsNone(resolve_reference_wav_path(spec, base_dir=root))
+                    with self.assertRaises(ValueError):
+                        validate_voice_ref_spec(spec, base_dir=root)
+
+    def test_voice_ref_unknown_builtin_logs_warning_and_falls_back(self) -> None:
+        from voice.voice_ref import resolve_reference_wav_path
+
+        with self.assertLogs("voice.voice_ref", level="WARNING") as logs:
+            resolved = resolve_reference_wav_path("builtin:missing-voice.wav", base_dir=APP_DIR)
+        self.assertIsNotNone(resolved)
+        assert resolved is not None
+        self.assertEqual(resolved.name, "zh-female-calm.wav")
+        self.assertTrue(any("Unknown builtin voice" in line for line in logs.output))
+
+    def test_voxcpm_wrap_socket_failure_closes_raw_socket(self) -> None:
+        import voice.voxcpm_client as vox_mod
+
+        class _FakeConn:
+            def __init__(self) -> None:
+                self.sock = None
+
+            def request(self, *args, **kwargs):
+                raise ConnectionError("request failed after TLS setup error")
+
+            def close(self) -> None:
+                pass
+
+        raw_sock = MagicMock()
+        ctx = MagicMock()
+        ctx.wrap_socket.side_effect = OSError("tls handshake failed")
+        client = VoxCPMClient({"ai": {"api_key": "sk-test-wrap"}}, api_key="sk-test-wrap")
+        with (
+            patch.object(
+                vox_mod.socket,
+                "getaddrinfo",
+                return_value=[(2, 1, 6, "", ("93.184.216.34", 443))],
+            ),
+            patch.object(vox_mod.socket, "create_connection", return_value=raw_sock),
+            patch.object(vox_mod.ssl, "create_default_context", return_value=ctx),
+            patch.object(vox_mod.http.client, "HTTPSConnection", return_value=_FakeConn()),
+        ):
+            with self.assertRaises(ConnectionError):
+                client._post_with_http_client(
+                    "https://api.modelbest.cn/v1/audio/speech",
+                    b"{}",
+                    {},
+                    2.0,
+                    time.monotonic(),
+                )
+        raw_sock.close.assert_called_once()
+
+    def test_voxcpm_timeout_error_is_not_retried(self) -> None:
+        client = VoxCPMClient({"ai": {"api_key": "sk-test-timeout"}}, api_key="sk-test-timeout")
+        client._post_with_http_client = MagicMock(side_effect=TimeoutError("timed out"))
+        with self.assertRaises(VoxCPMError) as ctx:
+            client.synthesize("超时测试", reference_wav=b"")
+        self.assertEqual(ctx.exception.code, "timeout")
+        self.assertEqual(client._post_with_http_client.call_count, 1)
+
+    def test_legacy_vad_ignores_barge_in_and_detects_short_phrase_in_quiet_room(self) -> None:
+        from voice.audio_mgr import LegacyVADTracker
+
+        vad = LegacyVADTracker(
+            silence_threshold_db=-42.0,
+            silence_stop_s=1.2,
+            start_ts=0.0,
+        )
+        # First frame at barge-in level must not poison the noise floor or threshold.
+        self.assertFalse(vad.update(-15.0, 0.0))
+        self.assertEqual(vad.floor_samples, [])
+        self.assertEqual(vad.current_threshold_db(), -42.0)
+
+        # -39.7 dB ambient noise raises threshold only moderatingly (not to -26 dB).
+        for idx in range(4):
+            self.assertFalse(vad.update(-39.7, 0.1 * idx))
+        self.assertAlmostEqual(vad.current_threshold_db(), -35.2, places=1)
+        self.assertLessEqual(vad.current_threshold_db(), -34.0)
+
+        # A quiet short utterance slightly above the floor still triggers speech.
+        for ts in (0.5, 0.6, 0.7):
+            self.assertFalse(vad.update(-33.0, ts))
+        self.assertTrue(vad.speech_seen)
+        self.assertLessEqual(vad.eff_threshold_db, -34.0)
+
+        ended = False
+        for ts in (0.9, 1.2, 1.5, 1.8, 2.0):
+            ended = vad.update(-39.7, ts) or ended
+        self.assertTrue(ended)
+
+    def test_clean_asr_transcript_keeps_punctuated_short_phrase(self) -> None:
+        from voice.asr_client import clean_asr_transcript
+
+        self.assertEqual(clean_asr_transcript("好的，打开客厅灯！"), "好的，打开客厅灯！")
+        self.assertEqual(clean_asr_transcript("嗯。"), "嗯。")
+        self.assertEqual(clean_asr_transcript("，。！？"), "")
+
     def test_voxcpm_attaches_default_ref_audio_and_allows_opt_out(self) -> None:
         pcm = synthesize_tone_pcm(440.0, duration_s=0.1, sample_rate=48000)
         stream_wav = _make_streaming_wav(pcm, sample_rate=48000)
@@ -956,6 +1089,25 @@ class VoiceRefAndDiagnosticsRegressionTests(unittest.TestCase):
         )
         texts_svc = [op[3] for op in canvas.ops if op[0] == "str"]
         self.assertIn("语音服务异常", texts_svc)
+
+        canvas.ops.clear()
+        hm.clear()
+        render_voice_overlay(
+            canvas,
+            {
+                "voice_status": {
+                    "open": True,
+                    "mode": "realtime",
+                    "phase": "error",
+                    "error": "econnreset by peer",
+                }
+            },
+            hm,
+            assets,
+        )
+        texts_rt_en = [op[3] for op in canvas.ops if op[0] == "str"]
+        self.assertIn("对话连接异常", texts_rt_en)
+        self.assertNotIn("未能听清", texts_rt_en)
 
     def test_normalize_prompt_pcm16_balances_quiet_and_caps_loud(self) -> None:
         from scripts.gen_prompt_wavs import normalize_prompt_pcm16
