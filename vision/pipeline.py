@@ -795,7 +795,19 @@ class VisionPipeline:
             },
         )
         if trig.scene_id:
-            self.tools.execute("ha_trigger_scene", {"scene_id": trig.scene_id})
+            scene_res = self.tools.execute(
+                "ha_trigger_scene",
+                {"scene_id": trig.scene_id, "source": f"vision:{trig.rule_id}"},
+            )
+            if not scene_res.get("ok") or scene_res.get("partial"):
+                warn_msg = str(scene_res.get("message") or scene_res.get("error") or "场景联动异常")
+                logger.warning("Vision rule %s scene %s warning: %s", trig.rule_id, trig.scene_id, warn_msg)
+                self.store.push_alert(
+                    f"场景联动提示 · {scene_res.get('scene_name') or trig.scene_id}",
+                    warn_msg,
+                    severity="warning",
+                    source="vision",
+                )
         if trig.rule_id == "welcome_home":
             self.store.set_screen_awake(True)
 

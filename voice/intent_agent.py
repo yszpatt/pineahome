@@ -215,8 +215,10 @@ class VoiceIntentAgent:
         # 4. Scenes
         for alias, sc in self._scene_aliases:
             if alias in text:
-                res = self.tools.execute("ha_trigger_scene", {"scene_id": sc["id"]})
+                res = self.tools.execute("ha_trigger_scene", {"scene_id": sc["id"], "source": "voice"})
                 if res.get("ok"):
+                    if res.get("warnings") and res.get("message"):
+                        return IntentResult(handled=True, reply=str(res["message"]), mode="rule")
                     return IntentResult(handled=True, reply=f"已为您切换到{sc['name']}", mode="rule")
                 return IntentResult(
                     handled=True,

@@ -1,5 +1,6 @@
 """Agent tool schemas, execution dispatch, and high-risk action confirmation gate."""
 import logging
+import re
 import time
 from typing import Any
 
@@ -135,6 +136,11 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
 ]
 
 
+def _norm_match_text(text: str) -> str:
+    """Normalize text for resilient keyword matching (handles spaces like '沙发  灯')."""
+    return re.sub(r"\s+", "", str(text or "")).lower()
+
+
 def is_high_risk_action(domain: str, service: str, entity_id: str = "") -> bool:
     dom = (domain or "").strip().lower()
     if not dom and "." in entity_id:
@@ -159,6 +165,279 @@ class HAToolExecutor:
         self.cfg = cfg
         self.bus = event_bus
         self.fill_light = fill_light
+
+    def _find_scene_config(self, scene_id: str) -> dict[str, Any] | None:
+        target = str(scene_id or "").strip()
+        if not target:
+            return None
+        for sc in self.cfg.get("scenes") or []:
+            if isinstance(sc, dict) and str(sc.get("id", "")).strip() == target:
+                return sc
+        return None
+
+    def _resolve_scene_action_entity(self, action: dict[str, Any]) -> tuple[str, str]:
+        explicit_eid = str(action.get("entity_id", "") or "").strip()
+        if explicit_eid:
+            return explicit_eid, "explicit"
+
+        raw_kws = action.get("match_keywords") or []
+        keywords = [_norm_match_text(k) for k in raw_kws if _norm_match_text(k)]
+        if not keywords:
+            return "", "missing"
+
+        domain = str(action.get("domain", "") or "").strip().lower()
+        for room in self.cfg.get("rooms") or []:
+            if not isinstance(room, dict):
+                continue
+            for dev in room.get("devices") or []:
+                if not isinstance(dev, dict):
+                    continue
+                dev_eid = str(dev.get("entity_id", "") or "").strip()
+                if not dev_eid:
+                    continue
+                dev_dom = dev_eid.split(".", 1)[0].lower() if "." in dev_eid else str(dev.get("type", "") or "").lower()
+                if domain and dev_dom != domain:
+                    continue
+                if self.ha.is_protected(dev_eid):
+                    continue
+                haystacks = [_norm_match_text(dev_eid), _norm_match_text(dev.get("name", ""))]
+                haystacks.extend(_norm_match_text(a) for a in (dev.get("aliases") or []))
+                if any(kw in hs for kw in keywords for hs in haystacks if hs):
+                    return dev_eid, "room_match"
+
+        entities = self.store.snapshot_entities()
+        for eid in sorted(entities):
+            ent_dom = eid.split(".", 1)[0].lower() if "." in eid else ""
+            if domain and ent_dom != domain:
+                continue
+            if self.ha.is_protected(eid):
+                continue
+            st = entities[eid] or {}
+            attrs = st.get("attributes") if isinstance(st, dict) else {}
+            fname = attrs.get("friendly_name", "") if isinstance(attrs, dict) else ""
+            haystacks = [_norm_match_text(eid), _norm_match_text(fname)]
+            if any(kw in hs for kw in keywords for hs in haystacks if hs):
+                return eid, "ha_match"
+
+        return "", "missing"
+
+    def _execute_scene_action(self, action: dict[str, Any]) -> dict[str, Any]:
+        domain = str(action.get("domain", "") or "").strip().lower()
+        service = str(action.get("service", "") or "").strip().lower()
+        label = str(action.get("name") or action.get("entity_id") or "目标设备").strip()
+        if service == "turn_on":
+            action_verb = "打开"
+        elif service == "turn_off":
+            action_verb = "关闭"
+        else:
+            action_verb = f"{domain}.{service}" if domain else service
+
+        target_eid, match_source = self._resolve_scene_action_entity(action)
+        if not target_eid:
+            return {
+                "ok": False,
+                "status": "unconfigured",
+                "entity_id": "",
+                "domain": domain,
+                "service": service,
+                "name": label,
+                "match_source": match_source,
+                "error": "target_not_found",
+                "message": f"未配置或未匹配到{label}实体",
+            }
+
+        target_dom = target_eid.split(".", 1)[0].lower() if "." in target_eid else ""
+        if not domain:
+            domain = target_dom or "homeassistant"
+
+        blocked = self.ha.is_protected(target_eid)
+        if blocked:
+            logger.warning("Blocked scene action %s.%s on protected entity %s", domain, service, target_eid)
+            return {
+                "ok": False,
+                "status": "protected",
+                "entity_id": target_eid,
+                "domain": domain,
+                "service": service,
+                "name": label,
+                "match_source": match_source,
+                "error": "protected_entity",
+                "message": f"{label}({target_eid})在保护清单中，已拦截{action_verb}",
+            }
+
+        if (
+            domain in HIGH_RISK_DOMAINS
+            or target_dom in HIGH_RISK_DOMAINS
+            or is_high_risk_action(domain, service, target_eid)
+        ):
+            logger.warning("Blocked high-risk scene action %s.%s on %s", domain, service, target_eid)
+            return {
+                "ok": False,
+                "status": "blocked_high_risk",
+                "entity_id": target_eid,
+                "domain": domain,
+                "service": service,
+                "name": label,
+                "match_source": match_source,
+                "error": "high_risk_blocked",
+                "message": f"场景规则禁止自动操作高危设备：{target_eid}",
+            }
+
+        cached = self.store.get_entity(target_eid)
+        if cached is not None and str(cached.get("state", "")).strip().lower() == "unavailable":
+            return {
+                "ok": False,
+                "status": "unavailable",
+                "entity_id": target_eid,
+                "domain": domain,
+                "service": service,
+                "name": label,
+                "match_source": match_source,
+                "error": "entity_unavailable",
+                "message": f"{label}({target_eid})当前离线(unavailable)，跳过{action_verb}",
+            }
+
+        svc_data = dict(action.get("data") or {})
+        svc_data["entity_id"] = target_eid
+        call_res = self.ha.call_service(domain, service, svc_data)
+        if call_res.get("ok"):
+            return {
+                "ok": True,
+                "status": "ok",
+                "entity_id": target_eid,
+                "domain": domain,
+                "service": service,
+                "name": label,
+                "match_source": match_source,
+                "message": f"已{action_verb}{label}",
+            }
+
+        err = str(call_res.get("error") or "failed")
+        status = (
+            "protected"
+            if err == "protected_entity"
+            else ("unconfigured" if err == "unconfigured" else "error")
+        )
+        return {
+            "ok": False,
+            "status": status,
+            "entity_id": target_eid,
+            "domain": domain,
+            "service": service,
+            "name": label,
+            "match_source": match_source,
+            "error": err,
+            "message": str(call_res.get("message") or f"{action_verb}{label}失败({err})"),
+        }
+
+    def _execute_trigger_scene(self, scene_id: str, source: str = "tool") -> dict[str, Any]:
+        sc = self._find_scene_config(scene_id)
+        scene_name = str((sc or {}).get("name") or scene_id)
+        scene_map = (self.cfg.get("vision", {}).get("monitor", {}) or {}).get("scene_arming_map", {})
+        mapped_arming = (
+            str(scene_map.get(scene_id, "") or "").strip().lower()
+            if isinstance(scene_map, dict)
+            else ""
+        )
+        has_configured_actions = any(
+            isinstance(a, dict) for a in ((sc or {}).get("actions") or [])
+        )
+        enabled_actions = [
+            a
+            for a in ((sc or {}).get("actions") or [])
+            if isinstance(a, dict) and a.get("enabled", True)
+        ]
+        action_results = [self._execute_scene_action(a) for a in enabled_actions]
+
+        ha_scene_exists = self.store.get_entity(scene_id) is not None
+        force_ha_scene = bool((sc or {}).get("call_ha_scene", False))
+        if has_configured_actions:
+            should_call_ha_scene = ha_scene_exists or force_ha_scene
+        else:
+            should_call_ha_scene = (
+                ha_scene_exists
+                or force_ha_scene
+                or not mapped_arming
+                or self.ha.configured
+            )
+
+        ha_scene_called = False
+        ha_scene_res: dict[str, Any] | None = None
+        if should_call_ha_scene:
+            ha_scene_called = True
+            ha_scene_res = self.ha.trigger_scene(scene_id)
+
+        warnings = [str(r.get("message") or "") for r in action_results if not r.get("ok")]
+        actions_ok = all(bool(r.get("ok")) for r in action_results)
+        has_local_binding = bool(enabled_actions or mapped_arming)
+        if has_local_binding:
+            scene_ok = True
+            if ha_scene_called and ha_scene_res is not None and not ha_scene_res.get("ok"):
+                err_txt = str(ha_scene_res.get("message") or ha_scene_res.get("error") or "ha_scene_failed")
+                warnings.append(f"HA场景调用失败：{err_txt}")
+        else:
+            scene_ok = bool((ha_scene_res or {}).get("ok", False))
+
+        partial = bool(scene_ok and warnings)
+        mode_tag = f"{scene_name}({mapped_arming})" if mapped_arming else scene_name
+        if not scene_ok:
+            err_txt = str(
+                (ha_scene_res or {}).get("message")
+                or (ha_scene_res or {}).get("error")
+                or "scene_failed"
+            )
+            summary_msg = f"触发{mode_tag}失败：{err_txt}"
+        elif warnings:
+            summary_msg = f"已切换{mode_tag}，但" + "；".join(warnings)
+        elif action_results:
+            summary_msg = f"已切换{mode_tag}：" + "、".join(
+                str(r.get("message") or "") for r in action_results
+            )
+        else:
+            summary_msg = f"已切换{mode_tag}"
+
+        actions_log = (
+            ", ".join(
+                f"{r['domain']}.{r['service']}({r['entity_id'] or 'unconfigured'})={r['status']}"
+                for r in action_results
+            )
+            or "none"
+        )
+        ha_scene_log = (
+            "skipped"
+            if not ha_scene_called
+            else ("ok" if (ha_scene_res or {}).get("ok") else str((ha_scene_res or {}).get("error") or "failed"))
+        )
+        log_fn = logger.warning if (not scene_ok or warnings) else logger.info
+        log_fn(
+            "[scene] scene=%s(%s) source=%s arming=%s ha_scene=%s actions=[%s] msg=%s",
+            scene_id,
+            scene_name,
+            source,
+            mapped_arming or "-",
+            ha_scene_log,
+            actions_log,
+            summary_msg,
+        )
+
+        result: dict[str, Any] = {
+            "ok": scene_ok,
+            "scene_id": scene_id,
+            "scene_name": scene_name,
+            "source": source,
+            "arming_mode": mapped_arming,
+            "ha_scene_called": ha_scene_called,
+            "actions": action_results,
+            "actions_ok": actions_ok,
+            "partial": partial,
+            "warnings": warnings,
+            "message": summary_msg,
+        }
+        if not scene_ok:
+            result["error"] = str((ha_scene_res or {}).get("error") or "scene_failed")
+        else:
+            self.bus.publish("scene.triggered", dict(result))
+        return result
 
     def execute(
         self,
@@ -198,11 +477,9 @@ class HAToolExecutor:
             )
 
         if tool_name == "ha_trigger_scene":
-            scene_id = str(params["scene_id"])
-            res = self.ha.trigger_scene(scene_id)
-            if res.get("ok"):
-                self.bus.publish("scene.triggered", {"scene_id": scene_id})
-            return res
+            scene_id = str(params["scene_id"]).strip()
+            source = str(params.get("source") or "tool").strip() or "tool"
+            return self._execute_trigger_scene(scene_id, source=source)
 
         if tool_name == "ha_call_service":
             domain = str(params["domain"])

@@ -58,6 +58,7 @@ ALLOWED_ACTIONS = frozenset(
         "wake_screen",
         "manual_vlm_review",
         "toggle_rule",
+        "trigger_scene",
         "restart_wake_listener",
         "exit_app",
     }
@@ -563,6 +564,8 @@ class WebAdminServer:
                     "led_mode": summary["led_mode"],
                     "screen_awake": summary["screen_awake"],
                     "selected_room": summary["selected_room"],
+                    "active_scene": summary.get("active_scene", ""),
+                    "last_scene_result": summary.get("last_scene_result"),
                     "standby_timeout_s": ctrl.standby_timeout_s,
                 },
                 "vision": summary["vision_status"],
@@ -632,6 +635,8 @@ class WebAdminServer:
                 "led_mode": "activity",
                 "screen_awake": True,
                 "selected_room": cfg.get("device", {}).get("default_room", "living_room"),
+                "active_scene": "",
+                "last_scene_result": None,
                 "standby_timeout_s": cfg.get("device", {}).get("standby_timeout_s", 120),
             },
             "vision": {
@@ -1137,6 +1142,12 @@ class WebAdminServer:
                 return HTTPStatus.BAD_REQUEST, {"ok": False, "error": f"Unknown rule_id: {rid}"}
             ctrl.handle_action("toggle_rule", rid)
             return HTTPStatus.OK, {"ok": True, "rule_id": rid, "enabled": ctrl.rules.is_rule_enabled(rid)}
+        if action == "trigger_scene":
+            scene_id = str(body.get("scene_id") or "").strip()
+            if not scene_id:
+                return HTTPStatus.BAD_REQUEST, {"ok": False, "error": "scene_id is required"}
+            res = ctrl.trigger_scene(scene_id, source="web")
+            return HTTPStatus.OK, res
         if action == "refresh_ha":
             ctrl.handle_action("refresh_ha", None)
             return HTTPStatus.OK, {"ok": True, "message": "已发起 Home Assistant 状态刷新"}

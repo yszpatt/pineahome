@@ -1182,11 +1182,50 @@
       const accentOpts = ACCENT_OPTIONS.map(([val, lbl]) =>
         `<option value="${val}" ${sc.accent === val ? "selected" : ""}>${esc(lbl)}</option>`
       ).join("");
+      const acts = Array.isArray(sc.actions) ? sc.actions : [];
+      const actsHtml = acts.map((act, aidx) => {
+        const svcVal = `${act.domain || "light"}.${act.service || "turn_on"}`;
+        const isOn = svcVal === "light.turn_on";
+        const isOff = svcVal === "light.turn_off";
+        return `
+          <div class="grid-4" style="align-items:end;padding-top:6px;border-top:1px dashed var(--border,#e5e0d5);">
+            <label class="switch-line" style="margin:0;">
+              <input type="checkbox" data-sc-act-en="${sidx}:${aidx}" ${act.enabled !== false ? "checked" : ""} />
+              <span>启用动作 #${aidx + 1}</span>
+            </label>
+            <div class="field">
+              <label>服务</label>
+              <select data-sc-act-svc="${sidx}:${aidx}">
+                <option value="light.turn_on" ${isOn ? "selected" : ""}>light.turn_on (开灯)</option>
+                <option value="light.turn_off" ${isOff ? "selected" : ""}>light.turn_off (关灯)</option>
+                ${!isOn && !isOff ? `<option value="${esc(svcVal)}" selected>${esc(svcVal)}</option>` : ""}
+              </select>
+            </div>
+            <div class="field">
+              <label>目标实体 ID</label>
+              <div class="field-row">
+                <input type="text" class="mono" data-sc-act-eid="${sidx}:${aidx}" value="${esc(act.entity_id || "")}" placeholder="light.xxx" />
+                <button type="button" class="btn btn-secondary btn-sm" data-sc-act-pick="${sidx}:${aidx}">选择</button>
+              </div>
+            </div>
+            <div class="field">
+              <label>标签</label>
+              <div class="field-row">
+                <input type="text" data-sc-act-name="${sidx}:${aidx}" value="${esc(act.name || "")}" placeholder="沙发灯" />
+                <button type="button" class="btn btn-ghost btn-sm" data-sc-act-del="${sidx}:${aidx}">删</button>
+              </div>
+            </div>
+          </div>
+        `;
+      }).join("");
+      const triggerDisabled = state.status && state.status.standalone ? "disabled" : "";
       return `
         <div class="sub-card">
           <div class="card-head">
             <strong>场景 #${sidx + 1} · ${esc(sc.name || sc.id || "")}</strong>
             <div class="chip-row">
+              <button type="button" class="btn btn-secondary btn-sm" data-sc-trigger="${sidx}" ${triggerDisabled}>立即触发</button>
+              <button type="button" class="btn btn-ghost btn-sm" data-sc-act-add="${sidx}">+ 绑定动作</button>
               <button type="button" class="btn btn-ghost btn-sm" data-sc-up="${sidx}" ${sidx === 0 ? "disabled" : ""}>上移</button>
               <button type="button" class="btn btn-ghost btn-sm" data-sc-del="${sidx}">删除</button>
             </div>
@@ -1212,6 +1251,7 @@
               <select data-sc-acc="${sidx}">${accentOpts}</select>
             </div>
           </div>
+          ${actsHtml}
         </div>
       `;
     }).join("");
@@ -1407,6 +1447,60 @@
     }));
     root.querySelectorAll("[data-sc-del]").forEach((btn) => btn.addEventListener("click", () => {
       scenes.splice(Number(btn.dataset.scDel), 1);
+      markDirty();
+      renderRoomsTab();
+    }));
+    root.querySelectorAll("[data-sc-trigger]").forEach((btn) => btn.addEventListener("click", () => {
+      const sc = scenes[Number(btn.dataset.scTrigger)];
+      if (sc && sc.id) {
+        runDeviceAction({ action: "trigger_scene", scene_id: sc.id });
+      }
+    }));
+    root.querySelectorAll("[data-sc-act-add]").forEach((btn) => btn.addEventListener("click", () => {
+      const sc = scenes[Number(btn.dataset.scActAdd)];
+      sc.actions = Array.isArray(sc.actions) ? sc.actions : [];
+      sc.actions.push({ enabled: true, name: "", domain: "light", service: "turn_on", entity_id: "" });
+      markDirty();
+      renderRoomsTab();
+    }));
+    const parsePair = (val) => val.split(":").map(Number);
+    root.querySelectorAll("[data-sc-act-en]").forEach((inp) => inp.addEventListener("change", () => {
+      const [si, ai] = parsePair(inp.dataset.scActEn);
+      scenes[si].actions[ai].enabled = inp.checked;
+      markDirty();
+    }));
+    root.querySelectorAll("[data-sc-act-svc]").forEach((sel) => sel.addEventListener("change", () => {
+      const [si, ai] = parsePair(sel.dataset.scActSvc);
+      const [dom, svc] = sel.value.split(".");
+      scenes[si].actions[ai].domain = dom || "light";
+      scenes[si].actions[ai].service = svc || "turn_on";
+      markDirty();
+    }));
+    root.querySelectorAll("[data-sc-act-eid]").forEach((inp) => inp.addEventListener("input", () => {
+      const [si, ai] = parsePair(inp.dataset.scActEid);
+      scenes[si].actions[ai].entity_id = inp.value.trim();
+      markDirty();
+    }));
+    root.querySelectorAll("[data-sc-act-name]").forEach((inp) => inp.addEventListener("input", () => {
+      const [si, ai] = parsePair(inp.dataset.scActName);
+      scenes[si].actions[ai].name = inp.value;
+      markDirty();
+    }));
+    root.querySelectorAll("[data-sc-act-pick]").forEach((btn) => btn.addEventListener("click", () => {
+      const [si, ai] = parsePair(btn.dataset.scActPick);
+      openEntityPicker("light", (ent) => {
+        const act = scenes[si].actions[ai];
+        act.entity_id = ent.entity_id;
+        if (!act.name) act.name = ent.friendly_name || ent.entity_id;
+        if (ent.domain) act.domain = ent.domain;
+        markDirty();
+        renderRoomsTab();
+      });
+    }));
+    root.querySelectorAll("[data-sc-act-del]").forEach((btn) => btn.addEventListener("click", () => {
+      const [si, ai] = parsePair(btn.dataset.scActDel);
+      scenes[si].actions.splice(ai, 1);
+      if (scenes[si].actions.length === 0) delete scenes[si].actions;
       markDirty();
       renderRoomsTab();
     }));
@@ -1941,7 +2035,8 @@
   async function runDeviceAction(payload) {
     try {
       const res = await apiFetch("/api/actions", { method: "POST", body: JSON.stringify(payload) });
-      showToast(res.message || "指令已执行", "ok");
+      const kind = (res.ok === false || res.partial) ? "warn" : "ok";
+      showToast(res.message || "指令已执行", kind);
       setTimeout(refreshStatus, 250);
     } catch (err) {
       showToast("执行失败: " + err.message, "err");

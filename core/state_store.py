@@ -6,6 +6,18 @@ import time
 from typing import Any, Callable
 
 
+def _scene_for_arming_mode(cfg: dict[str, Any], arming_mode: str) -> str:
+    mode = str(arming_mode or "").strip().lower()
+    if not mode:
+        return ""
+    scene_map = (cfg.get("vision", {}).get("monitor", {}) or {}).get("scene_arming_map", {})
+    if isinstance(scene_map, dict):
+        for scene_id, mapped in scene_map.items():
+            if str(mapped or "").strip().lower() == mode:
+                return str(scene_id).strip()
+    return ""
+
+
 class StateStore:
     """Central state container shared across HA sync, vision, voice, watchdog, and UI."""
 
@@ -30,6 +42,12 @@ class StateStore:
         self.active_tab: int = 0
         self.selected_room: str = dev_cfg.get("default_room", "living_room")
         self.active_device_sheet: str | None = None
+        init_arming = str(
+            (cfg.get("vision", {}).get("monitor", {}) or {}).get("arming_mode", "home")
+            or "home"
+        ).strip().lower()
+        self.active_scene: str = _scene_for_arming_mode(cfg, init_arming)
+        self.last_scene_result: dict[str, Any] | None = None
 
         self.vision_status: dict[str, Any] = {
             "active": False,
@@ -150,6 +168,8 @@ class StateStore:
                 "screen_awake": self.screen_awake,
                 "active_tab": self.active_tab,
                 "selected_room": self.selected_room,
+                "active_scene": self.active_scene,
+                "last_scene_result": deepcopy(self.last_scene_result),
                 "vision_status": deepcopy(self.vision_status),
                 "voice_status": dict(self.voice_status),
                 "health": dict(self.health),
@@ -209,6 +229,13 @@ class StateStore:
             arming = str((monitor_cfg or {}).get("arming_mode", "home") or "home").strip().lower()
             if arming in ("home", "away", "night"):
                 self.vision_status["arming_mode"] = arming
+            scene_ids = {
+                str(s.get("id")).strip()
+                for s in (cfg.get("scenes") or [])
+                if isinstance(s, dict) and str(s.get("id") or "").strip()
+            }
+            if not self.active_scene or (scene_ids and self.active_scene not in scene_ids):
+                self.active_scene = _scene_for_arming_mode(cfg, self.vision_status["arming_mode"])
             if room_ids and self.selected_room not in room_ids:
                 default_rid = str(dev_cfg.get("default_room", "")).strip()
                 self.selected_room = default_rid if default_rid in room_ids else room_ids[0]
@@ -271,6 +298,13 @@ class StateStore:
     def set_active_device_sheet(self, entity_id: str | None) -> None:
         with self._lock:
             self.active_device_sheet = entity_id
+        self.mark_dirty()
+
+    def set_active_scene(self, scene_id: str, result: dict[str, Any] | None = None) -> None:
+        with self._lock:
+            self.active_scene = str(scene_id or "").strip()
+            if result is not None:
+                self.last_scene_result = deepcopy(result)
         self.mark_dirty()
 
     # ---------------- Vision & Voice ----------------
@@ -376,6 +410,8 @@ class StateStore:
                 "active_tab": self.active_tab,
                 "selected_room": self.selected_room,
                 "active_device_sheet": self.active_device_sheet,
+                "active_scene": self.active_scene,
+                "last_scene_result": deepcopy(self.last_scene_result),
                 "vision_status": deepcopy(self.vision_status),
                 "voice_status": deepcopy(self.voice_status),
                 "alerts": list(self.alerts),

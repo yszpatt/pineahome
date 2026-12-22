@@ -226,10 +226,24 @@ scenes:
     name: "回家模式"
     aliases: ["回家", "我回来了", "迎宾"]
     accent: "green"
+    actions:
+      - enabled: true
+        name: "沙发灯"
+        domain: "light"
+        service: "turn_on"
+        entity_id: "light.philips_cn_53515531_bulb_s_2_light"
+        match_keywords: ["沙发灯", "沙发", "sofa"]
   - id: "scene.leave_home"
     name: "离家模式"
     aliases: ["离家", "我出门了", "外出"]
     accent: "yellow"
+    actions:
+      - enabled: true
+        name: "沙发灯"
+        domain: "light"
+        service: "turn_off"
+        entity_id: "light.philips_cn_53515531_bulb_s_2_light"
+        match_keywords: ["沙发灯", "沙发", "sofa"]
   - id: "scene.movie_time"
     name: "观影模式"
     aliases: ["观影", "看电影", "影院模式"]

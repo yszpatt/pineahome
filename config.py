@@ -156,6 +156,43 @@ def _coerce_int(val: Any, default: int) -> int:
         return default
 
 
+def _normalize_scenes(cfg: dict[str, Any]) -> None:
+    """Normalize optional `scenes[].actions` without injecting empty keys onto plain scenes."""
+    scenes = cfg.get("scenes")
+    if not isinstance(scenes, list):
+        return
+    for sc in scenes:
+        if not isinstance(sc, dict):
+            continue
+        if "actions" not in sc or not isinstance(sc.get("actions"), list):
+            continue
+        norm_actions: list[Any] = []
+        for raw_act in sc["actions"]:
+            if not isinstance(raw_act, dict):
+                norm_actions.append(raw_act)
+                continue
+            act = dict(raw_act)
+            act["enabled"] = _coerce_bool(act.get("enabled", True), True)
+            domain = str(act.get("domain", "") or "").strip().lower()
+            service = str(act.get("service", "") or "").strip().lower()
+            entity_id = str(act.get("entity_id", "") or "").strip()
+            if not domain and "." in entity_id:
+                domain = entity_id.split(".", 1)[0].strip().lower()
+            act["domain"] = domain
+            act["service"] = service
+            act["entity_id"] = entity_id
+            if "name" in act:
+                act["name"] = str(act.get("name", "") or "").strip()
+            if "match_keywords" in act and isinstance(act["match_keywords"], (list, tuple)):
+                act["match_keywords"] = [
+                    str(k).strip() for k in act["match_keywords"] if str(k or "").strip()
+                ]
+            if "data" in act and isinstance(act["data"], dict):
+                act["data"] = deepcopy(act["data"])
+            norm_actions.append(act)
+        sc["actions"] = norm_actions
+
+
 def _normalize_phase1_fields(cfg: dict[str, Any]) -> dict[str, Any]:
     """Fill Phase 1 defaults and coerce UI-submitted fields into clean primitives."""
     out = deep_merge(PHASE1_DEFAULTS, cfg) if isinstance(cfg, dict) else deepcopy(PHASE1_DEFAULTS)
@@ -369,6 +406,7 @@ def _normalize_phase1_fields(cfg: dict[str, Any]) -> dict[str, Any]:
     alerts_cfg["ha_notify_min_severity"] = str(
         alerts_cfg.get("ha_notify_min_severity", "warning") or "warning"
     ).strip().lower()
+    _normalize_scenes(out)
     return out
 
 
@@ -434,6 +472,40 @@ def validate_config(cfg: dict[str, Any]) -> list[str]:
     for idx, room in enumerate(rooms):
         if not isinstance(room, dict) or not str(room.get("id", "")).strip() or not str(room.get("name", "")).strip():
             raise ValueError(f"rooms[{idx}] must include non-empty id and name")
+
+    if "scenes" in cfg and cfg.get("scenes") is not None:
+        scenes = cfg.get("scenes")
+        if not isinstance(scenes, list):
+            raise ValueError("scenes must be a list")
+        for sidx, sc in enumerate(scenes):
+            if not isinstance(sc, dict) or not str(sc.get("id", "")).strip():
+                raise ValueError(f"scenes[{sidx}] must be a mapping with non-empty id")
+            if "actions" in sc and sc.get("actions") is not None:
+                actions = sc.get("actions")
+                if not isinstance(actions, list):
+                    raise ValueError(f"scenes[{sidx}].actions must be a list")
+                for aidx, act in enumerate(actions):
+                    if not isinstance(act, dict):
+                        raise ValueError(f"scenes[{sidx}].actions[{aidx}] must be a mapping")
+                    svc = str(act.get("service", "") or "").strip()
+                    dom = str(act.get("domain", "") or "").strip()
+                    eid = str(act.get("entity_id", "") or "").strip()
+                    if not svc:
+                        raise ValueError(f"scenes[{sidx}].actions[{aidx}].service is required")
+                    if not dom and "." not in eid:
+                        raise ValueError(
+                            f"scenes[{sidx}].actions[{aidx}] requires domain or entity_id containing '.'"
+                        )
+                    if "match_keywords" in act and act.get("match_keywords") is not None:
+                        if not isinstance(act["match_keywords"], list):
+                            raise ValueError(
+                                f"scenes[{sidx}].actions[{aidx}].match_keywords must be a list"
+                            )
+                    if "data" in act and act.get("data") is not None:
+                        if not isinstance(act["data"], dict):
+                            raise ValueError(
+                                f"scenes[{sidx}].actions[{aidx}].data must be a mapping"
+                            )
 
     web_cfg = cfg.get("web", {})
     if web_cfg:
