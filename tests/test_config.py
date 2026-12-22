@@ -376,6 +376,14 @@ class ConfigTests(unittest.TestCase):
             {"vision": {"rules": {"auto_leave": {"threshold_s": True}}}},
             {"vision": {"rules": {"auto_leave": {"threshold_s": "abc"}}}},
             {"vision": {"rules": {"welcome_home": {"absence_threshold_s": None}}}},
+            {"vision": {"rules": {"auto_leave": {"threshold_s": 1e9}}}},
+            {"vision": {"rules": {"auto_leave": {"post_leave_guard_s": 1e9}}}},
+            {"vision": {"rules": {"auto_leave": {"person_confirm_s": 1e9}}}},
+            {"vision": {"rules": {"auto_leave": {"cooldown_s": 1e9}}}},
+            {"vision": {"rules": {"auto_leave": {"pre_off_warn_s": 1e9}}}},
+            {"vision": {"rules": {"welcome_home": {"absence_threshold_s": 1e9}}}},
+            {"vision": {"rules": {"pet_on_sofa": {"dwell_s": 1e9}}}},
+            {"vision": {"rules": {"fall_guard": {"dwell_s": 1e9}}}},
         ]
         for patch_cfg in bad_cases:
             with self.subTest(patch_cfg=patch_cfg):

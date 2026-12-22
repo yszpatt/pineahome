@@ -1808,18 +1808,18 @@
           <div class="grid-2">
             <div class="field">
               <label for="r-al-th">自动离家时长 (秒)</label>
-              <input id="r-al-th" type="number" min="30" step="10" value="${esc(al.threshold_s ?? 300)}" />
+              <input id="r-al-th" type="number" min="30" max="86400" step="10" value="${esc(al.threshold_s ?? 300)}" />
               <span class="text-xs muted">默认 300s (5 分钟) 方便测试，稳定后建议改为 1800s (30 分钟)</span>
             </div>
             <div class="field">
               <label for="r-al-confirm">有人确认防抖 (秒)</label>
-              <input id="r-al-confirm" type="number" min="0" step="0.5" value="${esc(al.person_confirm_s ?? 2.0)}" />
+              <input id="r-al-confirm" type="number" min="0" max="60" step="0.5" value="${esc(al.person_confirm_s ?? 2.0)}" />
             </div>
           </div>
           <div class="grid-3">
-            <div class="field"><label for="r-al-guard">关灯后静默期 (秒)</label><input id="r-al-guard" type="number" min="0" step="1" value="${esc(al.post_leave_guard_s ?? 20)}" /></div>
-            <div class="field"><label for="r-al-cd">离家冷却 (秒)</label><input id="r-al-cd" type="number" min="0" step="10" value="${esc(al.cooldown_s ?? 600)}" /></div>
-            <div class="field"><label for="r-al-warn">关灯前提醒 (秒, 0 关闭)</label><input id="r-al-warn" type="number" min="0" step="5" value="${esc(al.pre_off_warn_s ?? 60)}" /></div>
+            <div class="field"><label for="r-al-guard">关灯后静默期 (秒)</label><input id="r-al-guard" type="number" min="0" max="600" step="1" value="${esc(al.post_leave_guard_s ?? 20)}" /></div>
+            <div class="field"><label for="r-al-cd">离家冷却 (秒)</label><input id="r-al-cd" type="number" min="0" max="86400" step="10" value="${esc(al.cooldown_s ?? 600)}" /></div>
+            <div class="field"><label for="r-al-warn">关灯前提醒 (秒, 0 关闭)</label><input id="r-al-warn" type="number" min="0" max="86400" step="5" value="${esc(al.pre_off_warn_s ?? 60)}" /></div>
           </div>
           <label class="switch-line"><span>忽略宠物，仅按人判定 (ignore_pets)</span><input id="r-al-pets" type="checkbox" ${al.ignore_pets !== false ? "checked" : ""} /></label>
           <label class="switch-line"><span>夜间模式暂停 (pause_in_night)</span><input id="r-al-night" type="checkbox" ${al.pause_in_night !== false ? "checked" : ""} /></label>
@@ -1940,20 +1940,38 @@
       if (!box) return;
       const alTh = Number(al.threshold_s ?? 300);
       const whAbs = Number(wh.absence_threshold_s ?? 180);
+      const alConfirm = Number(al.person_confirm_s ?? 2.0);
+      const alGuard = Number(al.post_leave_guard_s ?? 20.0);
+      const alCd = Number(al.cooldown_s ?? 600.0);
+      const alWarn = Number(al.pre_off_warn_s ?? 60.0);
       const alEn = al.enabled !== false;
       const whEn = Boolean(wh.enabled);
       let errMsg = "";
-      if (!Number.isFinite(alTh) || alTh < 30) {
-        errMsg = "自动离家时长 (threshold_s) 必须为不小于 30 秒的数字";
+      let warnMsg = "";
+      if (!Number.isFinite(alTh) || alTh < 30 || alTh > 86400) {
+        errMsg = "自动离家时长 (threshold_s) 必须为 30 ~ 86400 秒之间的数字";
       } else if (alEn && whEn && Number.isFinite(whAbs) && alTh <= whAbs) {
         errMsg = "自动离家时长 (" + alTh + "s) 必须大于迎宾无人判定时长 (" + whAbs + "s)";
+      } else if (!Number.isFinite(alConfirm) || alConfirm < 0 || alConfirm > 60) {
+        errMsg = "有人确认防抖 (person_confirm_s) 必须为 0 ~ 60 秒之间的数字";
+      } else if (!Number.isFinite(alGuard) || alGuard < 0 || alGuard > 600) {
+        errMsg = "关灯后静默期 (post_leave_guard_s) 必须为 0 ~ 600 秒之间的数字";
+      } else if (!Number.isFinite(alCd) || alCd < 0 || alCd > 86400) {
+        errMsg = "离家冷却 (cooldown_s) 必须为 0 ~ 86400 秒之间的数字";
+      } else if (!Number.isFinite(alWarn) || alWarn < 0 || alWarn > 86400) {
+        errMsg = "关灯前提醒 (pre_off_warn_s) 必须为 0 ~ 86400 秒之间的数字";
+      } else if (alWarn > 0 && alWarn >= alTh) {
+        warnMsg = "提示：关灯前提醒 (" + alWarn + "s) ≥ 自动离家时长 (" + alTh + "s)，运行时不会发出预提醒";
       }
       if (errMsg) {
         box.textContent = errMsg;
-        box.classList.remove("hidden");
+        box.className = "diag-box err";
+      } else if (warnMsg) {
+        box.textContent = warnMsg;
+        box.className = "diag-box muted";
       } else {
         box.textContent = "";
-        box.classList.add("hidden");
+        box.className = "diag-box err hidden";
       }
     };
     syncAutoLeaveError();
@@ -1968,10 +1986,10 @@
 
     $("r-al-en").addEventListener("change", (e) => { al.enabled = e.target.checked; syncAutoLeaveError(); markDirty(); });
     $("r-al-th").addEventListener("input", (e) => { al.threshold_s = parseNum(e.target.value); syncAutoLeaveError(); markDirty(); });
-    $("r-al-confirm").addEventListener("input", (e) => { al.person_confirm_s = parseNum(e.target.value); markDirty(); });
-    $("r-al-guard").addEventListener("input", (e) => { al.post_leave_guard_s = parseNum(e.target.value); markDirty(); });
-    $("r-al-cd").addEventListener("input", (e) => { al.cooldown_s = parseNum(e.target.value); markDirty(); });
-    $("r-al-warn").addEventListener("input", (e) => { al.pre_off_warn_s = parseNum(e.target.value); markDirty(); });
+    $("r-al-confirm").addEventListener("input", (e) => { al.person_confirm_s = parseNum(e.target.value); syncAutoLeaveError(); markDirty(); });
+    $("r-al-guard").addEventListener("input", (e) => { al.post_leave_guard_s = parseNum(e.target.value); syncAutoLeaveError(); markDirty(); });
+    $("r-al-cd").addEventListener("input", (e) => { al.cooldown_s = parseNum(e.target.value); syncAutoLeaveError(); markDirty(); });
+    $("r-al-warn").addEventListener("input", (e) => { al.pre_off_warn_s = parseNum(e.target.value); syncAutoLeaveError(); markDirty(); });
     $("r-al-pets").addEventListener("change", (e) => { al.ignore_pets = e.target.checked; markDirty(); });
     $("r-al-night").addEventListener("change", (e) => { al.pause_in_night = e.target.checked; markDirty(); });
     $("r-al-quiet").addEventListener("change", (e) => { al.pause_in_quiet_hours = e.target.checked; markDirty(); });

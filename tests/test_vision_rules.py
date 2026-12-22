@@ -570,7 +570,39 @@ class AutoLeaveHysteresisTests(unittest.TestCase):
         engine.on_arming_mode_changed("away", now=400.0, source="manual")
         self.assertEqual(self._confirm_person(engine, 405.0, arming_mode="away", duration=10.0), [])
         self.assertEqual(engine.evaluate(self.person, now=420.0, arming_mode="away"), [])
+        self.assertEqual(engine.evaluate(self.person, now=421.0, arming_mode="away"), [])
         ret = engine.evaluate(self.person, now=422.0, arming_mode="away")
+        self.assertEqual([t.rule_id for t in ret], ["welcome_home"])
+
+    def test_gap_frames_stream_blind_spot_and_time_rollback(self) -> None:
+        # PROBE_1: two person frames 35s apart must NOT bypass person_confirm_s.
+        eng1 = SpatialRuleEngine(self.cfg)
+        eng1.on_arming_mode_changed("away", now=0.0, source="manual")
+        self.assertEqual(eng1.evaluate(self.person, now=25.0, arming_mode="away"), [])
+        self.assertEqual(eng1.evaluate(self.person, now=60.0, arming_mode="away"), [])
+        trigs = self._confirm_person(eng1, 60.5, arming_mode="away", duration=1.5)
+        self.assertEqual([t.rule_id for t in trigs], ["welcome_home"])
+
+        # PROBE_2: first frame after a 350s blind spot seeing a person must NOT fire auto_leave.
+        eng2 = SpatialRuleEngine(self.cfg)
+        self.assertEqual(eng2.evaluate([], now=0.0, arming_mode="home"), [])
+        self.assertEqual(eng2.evaluate(self.person, now=350.0, arming_mode="home"), [])
+        self._confirm_person(eng2, 350.5, arming_mode="home", duration=1.5)
+        self.assertEqual(
+            eng2.status_snapshot(now=352.0, arming_mode="home")["auto_leave_paused_reason"],
+            "person_present",
+        )
+
+        # PROBE_3: monotonic rollback must NOT inflate post_leave_guard_remaining_s.
+        eng3 = SpatialRuleEngine(self.cfg)
+        eng3.on_arming_mode_changed("away", now=300.0, source="manual")
+        st_rb = eng3.status_snapshot(now=250.0, arming_mode="away")
+        self.assertLessEqual(st_rb["post_leave_guard_remaining_s"], 20.0)
+        self.assertEqual(eng3.evaluate(self.person, now=250.0, arming_mode="away"), [])
+        self.assertEqual(self._confirm_person(eng3, 255.0, arming_mode="away", duration=10.0), [])
+        self.assertEqual(eng3.evaluate(self.person, now=270.0, arming_mode="away"), [])
+        self.assertEqual(eng3.evaluate(self.person, now=271.0, arming_mode="away"), [])
+        ret = eng3.evaluate(self.person, now=272.0, arming_mode="away")
         self.assertEqual([t.rule_id for t in ret], ["welcome_home"])
 
 

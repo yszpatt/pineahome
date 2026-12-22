@@ -101,6 +101,7 @@ class VisionPipeline:
         self._fps = 0.0
         self._last_frame_ts = 0.0
         self._last_ring_push_ts = 0.0
+        self._last_eval_mono: float | None = None
 
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
@@ -188,6 +189,11 @@ class VisionPipeline:
             # Immediately release all in-memory camera frames before closing camera.
             self.frame_ring.clear()
             self.close_camera()
+        else:
+            now_mono = time.monotonic()
+            if hasattr(self.rules, "on_privacy_resumed"):
+                self.rules.on_privacy_resumed(now=now_mono)
+            self._last_eval_mono = now_mono
 
     def _on_privacy_event(self, event: Any) -> None:
         self._on_privacy_mode_changed(bool(event.payload.get("enabled")))
@@ -201,6 +207,7 @@ class VisionPipeline:
                 str(act.get("entity_id") or "").strip()
                 for act in (payload.get("actions") or [])
                 if isinstance(act, dict)
+                and bool(act.get("ok"))
                 and str(act.get("service") or "").strip().lower() == "turn_off"
                 and str(act.get("entity_id") or "").strip()
             }
@@ -959,6 +966,10 @@ class VisionPipeline:
                 if not self._open_camera():
                     self._stop.wait(2.0)
                     continue
+                if self._last_eval_mono is not None and hasattr(self.rules, "reset_tracking_after_gap"):
+                    reconnect_mono = time.monotonic()
+                    self.rules.reset_tracking_after_gap(now=reconnect_mono, reason="camera_reconnected")
+                    self._last_eval_mono = reconnect_mono
 
             try:
                 with self._cam_lock:
@@ -1036,6 +1047,15 @@ class VisionPipeline:
                 self._last_ring_push_ts = now
 
             now_mono = time.monotonic()
+            al_cfg = ((self.cfg.get("vision") or {}).get("rules") or {}).get("auto_leave") or {}
+            person_confirm_s = float(al_cfg.get("person_confirm_s", 2.0))
+            gap_limit = max(5.0, person_confirm_s * 2.0)
+            if (
+                self._last_eval_mono is not None
+                and (now_mono - self._last_eval_mono) > gap_limit
+                and hasattr(self.rules, "reset_tracking_after_gap")
+            ):
+                self.rules.reset_tracking_after_gap(now=now_mono, reason="stream_gap")
             arming_mode = self._current_arming_mode()
             schedule_cfg = (self.cfg.get("vision") or {}).get("schedule") or {}
             quiet_now = is_quiet_now(schedule_cfg)
@@ -1045,6 +1065,7 @@ class VisionPipeline:
                 arming_mode=arming_mode,
                 is_quiet_hours=quiet_now,
             )
+            self._last_eval_mono = now_mono
             for trig in triggers:
                 self._handle_trigger(trig)
 

@@ -577,7 +577,8 @@ class ScenesRulesTests(unittest.TestCase):
         self.assertTrue(any("关沙发灯(离线)" in t for t in texts))
 
     def test_ha_http_500_and_exception_degrade_to_warning(self) -> None:
-        ctrl, sess = self._make_controller(entities=self._default_entities("on"))
+        cfg = deep_merge(self.cfg, {"vision": {"rules": {"leave_audit": {"enabled": False}}}})
+        ctrl, sess = self._make_controller(cfg=cfg, entities=self._default_entities("on"))
         bad_resp = MagicMock()
         bad_resp.status_code = 500
         bad_resp.text = "error"
@@ -946,6 +947,59 @@ class ScenesRulesTests(unittest.TestCase):
                     act_spy.assert_not_called()
             finally:
                 ctrl2.close()
+
+    def test_failed_turn_off_is_not_excluded_from_leave_audit(self) -> None:
+        cfg = deep_merge(
+            self.cfg,
+            {
+                "vision": {
+                    "rules": {
+                        "leave_audit": {
+                            "enabled": True,
+                            "check_entities": [SOFA_LIGHT_ID],
+                        }
+                    }
+                }
+            },
+        )
+        ctrl, sess = self._make_controller(cfg=cfg, entities=self._default_entities("on"))
+        bad_resp = MagicMock()
+        bad_resp.status_code = 500
+        bad_resp.text = "error"
+        bad_resp.raise_for_status.side_effect = requests.HTTPError("500 Server Error")
+        sess.post.return_value = bad_resp
+        with patch("ha.client.pytime.sleep"):
+            res = ctrl.trigger_scene("scene.leave_home", source="vision:auto_leave")
+        self.assertTrue(res["partial"])
+        self.assertFalse(res["actions"][0]["ok"])
+        events = ctrl.event_store.list_events(limit=10)
+        self.assertTrue(any(e["rule_id"] == "leave_audit" for e in events))
+        toast = ctrl.store.snapshot()["active_toast"]
+        self.assertIsNotNone(toast)
+        self.assertIn("离家防呆提醒", toast["title"])
+
+        # Succeeding turn_off excludes SOFA_LIGHT_ID from leave_audit.
+        ctrl2, sess2 = self._make_controller(cfg=cfg, entities=self._default_entities("on"))
+        sess2.post.return_value = _mock_response(200, [])
+        ctrl2.trigger_scene("scene.leave_home", source="vision:auto_leave")
+        events2 = ctrl2.event_store.list_events(limit=10)
+        self.assertFalse(any(e["rule_id"] == "leave_audit" for e in events2))
+
+    def test_restore_arming_state_uses_quiet_hours_and_ui_actions_record_activity(self) -> None:
+        with patch("main.is_quiet_now", return_value=True):
+            ctrl = PineaHomeController(deep_merge(self.cfg, {}), base_dir=Path(self.tmp.name))
+            self.addCleanup(ctrl.close)
+        self.assertEqual(
+            ctrl.store.snapshot()["vision_status"]["auto_leave_paused_reason"],
+            "quiet_hours",
+        )
+
+        with patch.object(ctrl.rules, "record_activity") as act_spy:
+            ctrl.handle_action("dismiss_toast", None)
+            ctrl.handle_action("close_voice", None)
+            with patch.object(ctrl.tools, "confirm_pending"):
+                ctrl.handle_action("resolve_confirm", {"confirm_id": "c1", "approved": True})
+            self.assertEqual(act_spy.call_count, 3)
 
 
 if __name__ == "__main__":

@@ -146,11 +146,17 @@ def render_vision(
     draw_text(img, 366, 84, "守护规则", color=RGB_INK, font=FONT_MD)
     draw_right(img, 604, 89, f"{enabled_cnt}/{len(rules_list)} 启用", color=RGB_INK_SUB, font=FONT_XS)
 
-    for idx, rule in enumerate(rules_list[:4]):
+    visible_rules = rules_list[:5]
+    if len(visible_rules) <= 4:
+        start_y, pitch, hit_y_off, hit_h = 140, 62, -10, 52
+    else:
+        start_y, pitch, hit_y_off, hit_h = 128, 54, -6, 48
+
+    for idx, rule in enumerate(visible_rules):
         rid = rule.get("id", f"rule_{idx}")
         label = _RULE_SHORT_NAMES.get(rid, rule.get("name", rid))
         enabled = bool(rule_states.get(rid, rule.get("enabled", True)))
-        ry = 140 + idx * 62
+        ry = start_y + idx * pitch
         draw_text(img, 366, ry + 4, label, color=RGB_INK, font=FONT_SM)
         draw_sprite(img, assets, "toggle_on_teal" if enabled else "toggle_off", 552, ry + 2)
-        hitmap.add((354, ry - 10, 260, 52), "toggle_rule", rid)
+        hitmap.add((354, ry + hit_y_off, 260, hit_h), "toggle_rule", rid)

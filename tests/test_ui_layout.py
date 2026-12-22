@@ -313,6 +313,21 @@ class UILayoutTests(unittest.TestCase):
             texts = rendered_texts()
             self.assertTrue(any("4/5 启用" in t for t in texts))
             self.assertTrue(any("home" in t for t in texts))
+            self.assertTrue(any("跌倒守护" in t for t in texts))
+            rule_targets = [t for t in hm.targets if t.action == "toggle_rule"]
+            self.assertEqual(len(rule_targets), 5)
+            self.assertIn("fall_guard", {t.payload for t in rule_targets})
+            self._assert_hitmap_in_bounds(hm)
+            # All 5 rule hit rows must not overlap vertically.
+            sorted_rows = sorted(rule_targets, key=lambda t: t.rect[1])
+            for prev, nxt in zip(sorted_rows, sorted_rows[1:]):
+                self.assertLessEqual(prev.rect[1] + prev.rect[3], nxt.rect[1])
+
+            # Toggling the 5th rule (fall_guard) works and updates rendered count to 5/5.
+            ctrl.handle_action("toggle_rule", "fall_guard")
+            self.assertTrue(ctrl.store.snapshot()["vision_status"]["rules"]["fall_guard"])
+            self.assertTrue(any("5/5 启用" in t for t in rendered_texts()))
+            ctrl.handle_action("toggle_rule", "fall_guard")
 
             # Toggling a rule updates snapshot vision_status rules and re-renders synced state.
             ctrl.handle_action("toggle_rule", "welcome_home")

@@ -14,7 +14,7 @@ if str(APP_ROOT) not in sys.path:
     sys.path.insert(0, str(APP_ROOT))
 
 from config import VALID_ARMING_MODES, load_config
-from core.alert_dispatcher import AlertDispatcher
+from core.alert_dispatcher import AlertDispatcher, is_quiet_now
 from core.event_bus import EventBus
 from core.state_store import StateStore, _scene_for_arming_mode
 from core.watchdog import SystemWatchdog
@@ -305,7 +305,12 @@ class PineaHomeController:
             active_mode = self.store.arming_mode
 
         self.rules.on_arming_mode_changed(active_mode, now=boot_mono, source="startup")
-        rule_st = self.rules.status_snapshot(now=boot_mono, arming_mode=active_mode)
+        schedule_cfg = (self.cfg.get("vision") or {}).get("schedule") or {}
+        rule_st = self.rules.status_snapshot(
+            now=boot_mono,
+            arming_mode=active_mode,
+            is_quiet_hours=is_quiet_now(schedule_cfg),
+        )
         self.store.update_vision(
             away_pending=rule_st["away_pending"],
             no_person_elapsed_s=rule_st["no_person_elapsed_s"],
@@ -344,7 +349,12 @@ class PineaHomeController:
                         self.store.set_active_scene(str(sid).strip())
                         break
         self.rules.on_arming_mode_changed(normalized, now=now_mono, source=source)
-        rule_st = self.rules.status_snapshot(now=now_mono, arming_mode=normalized)
+        schedule_cfg = (self.cfg.get("vision") or {}).get("schedule") or {}
+        rule_st = self.rules.status_snapshot(
+            now=now_mono,
+            arming_mode=normalized,
+            is_quiet_hours=is_quiet_now(schedule_cfg),
+        )
         self.store.update_vision(
             away_pending=rule_st["away_pending"],
             no_person_elapsed_s=rule_st["no_person_elapsed_s"],
@@ -463,7 +473,12 @@ class PineaHomeController:
                 return self.wake_listener.start()
             return False
 
-    def reload_config(self, new_cfg: dict[str, Any]) -> dict[str, Any]:
+    def reload_config(
+        self,
+        new_cfg: dict[str, Any],
+        *,
+        apply_arming_mode: bool = False,
+    ) -> dict[str, Any]:
         """Atomically apply a validated config dictionary to all live services."""
         with self._reload_lock:
             old_cfg = self.cfg
@@ -476,21 +491,48 @@ class PineaHomeController:
             )
             wake_changed = _wake_signature(old_cfg) != _wake_signature(new_cfg)
 
-            self.cfg = new_cfg
-            self.standby_timeout_s = float(new_cfg.get("device", {}).get("standby_timeout_s", 120))
-            self.tools.cfg = new_cfg
-            self.store.sync_config_state(new_cfg)
+            runtime_arming = self.store.arming_mode
+            req_mode = str(
+                ((new_cfg.get("vision") or {}).get("monitor") or {}).get("arming_mode") or ""
+            ).strip().lower()
+            effective_cfg = dict(new_cfg)
+            vis_copy = dict(effective_cfg.get("vision") or {})
+            mon_copy = dict(vis_copy.get("monitor") or {})
+            if not apply_arming_mode:
+                mon_copy["arming_mode"] = runtime_arming
+                vis_copy["monitor"] = mon_copy
+                effective_cfg["vision"] = vis_copy
 
-            ha_reconnect = self.ha.apply_config(new_cfg)
-            self.audio.apply_config(new_cfg)
-            self.asr.apply_config(new_cfg)
-            self.tts.apply_config(new_cfg)
-            self.vlm.apply_config(new_cfg)
-            self.agent.apply_config(new_cfg)
-            self.rules.apply_config(new_cfg)
-            self.vision.apply_config(new_cfg)
-            self.watchdog.apply_config(new_cfg, vlm_client=self.vlm)
-            storage_cfg = new_cfg.get("vision", {}).get("storage", {})
+            self.cfg = effective_cfg
+            self.standby_timeout_s = float(effective_cfg.get("device", {}).get("standby_timeout_s", 120))
+            self.tools.cfg = effective_cfg
+            self.store.sync_config_state(effective_cfg, preserve_runtime_arming=True)
+
+            ha_reconnect = self.ha.apply_config(effective_cfg)
+            self.audio.apply_config(effective_cfg)
+            self.asr.apply_config(effective_cfg)
+            self.tts.apply_config(effective_cfg)
+            self.vlm.apply_config(effective_cfg)
+            self.agent.apply_config(effective_cfg)
+            self.rules.apply_config(effective_cfg)
+            self.vision.apply_config(effective_cfg)
+            self.watchdog.apply_config(effective_cfg, vlm_client=self.vlm)
+            if apply_arming_mode and req_mode in VALID_ARMING_MODES and req_mode != runtime_arming:
+                self.set_arming_mode(req_mode, source="config_reload")
+            else:
+                schedule_cfg = (effective_cfg.get("vision") or {}).get("schedule") or {}
+                rule_st = self.rules.status_snapshot(
+                    arming_mode=self.store.arming_mode,
+                    is_quiet_hours=is_quiet_now(schedule_cfg),
+                )
+                self.store.update_vision(
+                    away_pending=rule_st["away_pending"],
+                    no_person_elapsed_s=rule_st["no_person_elapsed_s"],
+                    auto_leave_remaining_s=rule_st["auto_leave_remaining_s"],
+                    auto_leave_paused_reason=rule_st["auto_leave_paused_reason"],
+                    post_leave_guard_remaining_s=rule_st["post_leave_guard_remaining_s"],
+                )
+            storage_cfg = effective_cfg.get("vision", {}).get("storage", {})
             if isinstance(storage_cfg, dict):
                 self.event_store.apply_config(
                     max_events=int(storage_cfg.get("max_events", 500) or 500),
@@ -747,6 +789,9 @@ class PineaHomeController:
             "close_device_sheet",
             "toggle_privacy",
             "start_voice",
+            "close_voice",
+            "dismiss_toast",
+            "resolve_confirm",
             "toggle_rule",
             "set_fill_light",
             "manual_vlm_review",

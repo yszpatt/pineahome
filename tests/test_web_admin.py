@@ -778,6 +778,66 @@ class WebAdminTests(unittest.TestCase):
                 srv.stop()
                 ctrl.close()
 
+    def test_reload_config_preserves_runtime_arming_mode_without_state_split(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self._make_temp_cfg_dir(tmp, {"home_assistant": {"token": "ha-al-tok"}})
+            cfg = load_config(root, picoclaw_dir=None, modelbest_dir=None)
+            ctrl = PineaHomeController(cfg, base_dir=root)
+            srv = WebAdminServer(
+                ctrl,
+                base_dir=root,
+                host="127.0.0.1",
+                port=0,
+                picoclaw_dir=None,
+                modelbest_dir=None,
+                diag_session=_FakeDiagSession(),
+            )
+            port = srv.start()
+            base = f"http://127.0.0.1:{port}"
+            try:
+                ctrl.set_arming_mode("away", source="manual")
+                st_cfg, _, cfg_raw = _http_call(f"{base}/api/config")
+                self.assertEqual(st_cfg, 200)
+                draft = json.loads(cfg_raw.decode("utf-8"))["config"]
+                # Simulate stale browser draft carrying arming_mode="home".
+                draft["vision"]["monitor"]["arming_mode"] = "home"
+                draft["vision"]["rules"]["auto_leave"]["threshold_s"] = 1200
+
+                st_save, _, _ = _http_call(f"{base}/api/config", method="POST", body={"config": draft})
+                self.assertEqual(st_save, 200)
+                self.assertEqual(ctrl.store.arming_mode, "away")
+                self.assertEqual(ctrl.cfg["vision"]["monitor"]["arming_mode"], "away")
+                self.assertEqual(ctrl.rules._last_arming_mode, "away")
+                persisted = ctrl.event_store.get_runtime_state("arming_mode")
+                self.assertIsNotNone(persisted)
+                self.assertEqual(persisted["value"]["mode"], "away")
+                self.assertEqual(ctrl.rules.rules_cfg["auto_leave"]["threshold_s"], 1200.0)
+
+                # Explicit apply_arming_mode=True synchronizes store, cfg, rules, and DB atomically.
+                ctrl.reload_config(draft, apply_arming_mode=True)
+                self.assertEqual(ctrl.store.arming_mode, "home")
+                self.assertEqual(ctrl.cfg["vision"]["monitor"]["arming_mode"], "home")
+                self.assertEqual(ctrl.rules._last_arming_mode, "home")
+                persisted2 = ctrl.event_store.get_runtime_state("arming_mode")
+                self.assertIsNotNone(persisted2)
+                self.assertEqual(persisted2["value"]["mode"], "home")
+
+                # Standalone /api/status vision payload includes auto_leave_enabled & threshold_s.
+                standalone = WebAdminServer(
+                    controller=None,
+                    base_dir=root,
+                    host="127.0.0.1",
+                    port=0,
+                    picoclaw_dir=None,
+                    modelbest_dir=None,
+                )
+                svis = standalone.get_status()["vision"]
+                self.assertIn("auto_leave_enabled", svis)
+                self.assertIn("auto_leave_threshold_s", svis)
+            finally:
+                srv.stop()
+                ctrl.close()
+
 
 if __name__ == "__main__":
     unittest.main()

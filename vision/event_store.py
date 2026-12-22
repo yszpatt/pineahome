@@ -253,15 +253,23 @@ class VisionEventStore:
         encoded = json.dumps(value, ensure_ascii=False, default=str)
         with self._lock:
             conn = self._ensure_conn()
-            conn.execute(
-                """
-                INSERT INTO runtime_state (key, value, updated_at)
-                VALUES (?, ?, ?)
-                ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at
-                """,
-                (str(key), encoded, ts),
-            )
-            conn.commit()
+            try:
+                conn.execute(
+                    """
+                    INSERT INTO runtime_state (key, value, updated_at)
+                    VALUES (?, ?, ?)
+                    ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at
+                    """,
+                    (str(key), encoded, ts),
+                )
+                conn.commit()
+            except Exception:
+                if getattr(conn, "in_transaction", False):
+                    try:
+                        conn.rollback()
+                    except Exception:
+                        pass
+                raise
 
     def get_runtime_state(self, key: str) -> dict[str, Any] | None:
         """Read a persisted runtime state entry without creating a DB file if absent."""

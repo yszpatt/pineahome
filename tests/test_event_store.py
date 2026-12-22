@@ -96,6 +96,16 @@ class EventStoreTests(unittest.TestCase):
         fake_conn.close.assert_called_once()
         self.assertIsNone(store._conn)
 
+    def test_set_runtime_state_rolls_back_on_error(self) -> None:
+        store = VisionEventStore(":memory:")
+        fake_conn = MagicMock()
+        fake_conn.in_transaction = True
+        fake_conn.commit.side_effect = RuntimeError("disk full")
+        store._conn = fake_conn
+        with self.assertRaises(RuntimeError):
+            store.set_runtime_state("arming_mode", {"mode": "away"})
+        fake_conn.rollback.assert_called_once()
+
     def test_file_backend_persists_across_restart_without_images(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             db_path = Path(tmp) / "data" / "events.db"

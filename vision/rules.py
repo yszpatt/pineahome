@@ -6,6 +6,7 @@ from typing import Any
 PET_LABELS = frozenset({"cat", "dog", "pet"})
 PERSON_LABELS = frozenset({"person", "human"})
 _PERSON_CONFIRM_GAP_GRACE_S = 0.6
+_PERSON_FRAME_MAX_GAP_S = 1.5
 
 
 @dataclass(frozen=True)
@@ -190,6 +191,44 @@ class SpatialRuleEngine:
         self._person_missed_since = None
         self._person_confirmed = False
 
+    def _handle_time_rollback(self, ts: float) -> None:
+        """Safely re-anchor monotonic timers when time jumps backwards."""
+        self._clear_person_candidate()
+        self._absent_since = None
+        self._pet_sofa_since = None
+        self._fall_since = None
+        if self._no_person_since is not None and self._no_person_since > ts:
+            self._no_person_since = ts
+            self._pre_off_warned = False
+            self._away_pending = False
+        if self._away_entered_at is not None and self._away_entered_at > ts:
+            self._away_entered_at = ts
+        for rule_id in [k for k, v in self._last_triggered.items() if v > ts]:
+            del self._last_triggered[rule_id]
+        self._last_eval_ts = ts
+
+    def reset_tracking_after_gap(
+        self,
+        now: float | None = None,
+        *,
+        reason: str = "",
+    ) -> None:
+        """Clear transient detectors and re-anchor absence timer after stream/privacy blind spots."""
+        del reason
+        ts = time.monotonic() if now is None else float(now)
+        self._clear_person_candidate()
+        self._pet_sofa_since = None
+        self._fall_since = None
+        if self._last_arming_mode != "away":
+            self._no_person_since = ts
+            self._pre_off_warned = False
+            self._away_pending = False
+        self._last_eval_ts = ts
+
+    def on_privacy_resumed(self, now: float | None = None) -> None:
+        """Reset tracking state when exiting privacy mode."""
+        self.reset_tracking_after_gap(now=now, reason="privacy_resumed")
+
     def _eval_absence_countdown(
         self,
         ts: float,
@@ -198,6 +237,7 @@ class SpatialRuleEngine:
         *,
         is_quiet_hours: bool,
         allow_away_pending: bool,
+        person_pending: bool = False,
     ) -> list[RuleTrigger]:
         triggers: list[RuleTrigger] = []
         pause_in_quiet = bool(al_cfg.get("pause_in_quiet_hours", True))
@@ -214,7 +254,7 @@ class SpatialRuleEngine:
         if allow_away_pending and wh_abs > 0.0 and elapsed >= wh_abs:
             self._away_pending = True
 
-        if not al_cfg.get("enabled", False):
+        if person_pending or not al_cfg.get("enabled", False):
             return triggers
 
         al_threshold_s = float(al_cfg.get("threshold_s", 300.0))
@@ -303,7 +343,8 @@ class SpatialRuleEngine:
 
         guard_rem = 0.0
         if mode == "away" and self._away_entered_at is not None:
-            guard_rem = max(0.0, post_leave_guard_s - (ts - self._away_entered_at))
+            guard_elapsed = max(0.0, ts - self._away_entered_at)
+            guard_rem = min(post_leave_guard_s, max(0.0, post_leave_guard_s - guard_elapsed))
 
         elapsed = 0.0
         remaining: float | None = None
@@ -319,11 +360,13 @@ class SpatialRuleEngine:
         elif self._no_person_since is None:
             paused_reason = "person_present"
         else:
-            elapsed = max(0.0, ts - self._no_person_since)
+            anchor = self._no_person_since if self._no_person_since <= ts else ts
+            elapsed = max(0.0, ts - anchor)
             last_al = self._last_triggered.get("auto_leave")
+            valid_last_al = last_al if (last_al is not None and last_al <= ts) else None
             ready_at = max(
-                self._no_person_since + al_threshold_s,
-                (last_al + al_cd) if last_al is not None else 0.0,
+                anchor + al_threshold_s,
+                (valid_last_al + al_cd) if valid_last_al is not None else 0.0,
             )
             remaining = max(0.0, ready_at - ts)
 
@@ -390,6 +433,12 @@ class SpatialRuleEngine:
             mode = str(arming_mode).strip().lower()
             if mode not in ("home", "away", "night"):
                 mode = "home"
+            if (
+                (self._last_eval_ts is not None and ts < self._last_eval_ts)
+                or (self._away_entered_at is not None and ts < self._away_entered_at)
+                or (self._no_person_since is not None and ts < self._no_person_since)
+            ):
+                self._handle_time_rollback(ts)
             self._last_eval_ts = ts
             self._last_arming_mode = mode
             self._last_quiet_hours = bool(is_quiet_hours)
@@ -414,13 +463,13 @@ class SpatialRuleEngine:
                 self._clear_person_candidate()
                 person_confirmed_now = False
             elif persons:
-                if (
-                    self._person_candidate_since is not None
-                    and self._person_missed_since is not None
-                    and self._person_last_seen_ts is not None
-                    and (ts - self._person_last_seen_ts) > (_PERSON_CONFIRM_GAP_GRACE_S + 1e-9)
-                ):
-                    self._person_candidate_since = None
+                if self._person_candidate_since is not None and self._person_last_seen_ts is not None:
+                    person_gap = ts - self._person_last_seen_ts
+                    if person_gap > (_PERSON_FRAME_MAX_GAP_S + 1e-9) or (
+                        self._person_missed_since is not None
+                        and person_gap > (_PERSON_CONFIRM_GAP_GRACE_S + 1e-9)
+                    ):
+                        self._person_candidate_since = None
                 self._person_missed_since = None
                 if self._person_candidate_since is None:
                     self._person_candidate_since = ts
@@ -490,6 +539,7 @@ class SpatialRuleEngine:
                                 al_cfg,
                                 is_quiet_hours=bool(is_quiet_hours),
                                 allow_away_pending=False,
+                                person_pending=bool(persons),
                             )
                         )
             else:
@@ -550,6 +600,7 @@ class SpatialRuleEngine:
                             al_cfg,
                             is_quiet_hours=bool(is_quiet_hours),
                             allow_away_pending=True,
+                            person_pending=bool(persons),
                         )
                     )
 

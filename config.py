@@ -184,6 +184,7 @@ def _require_finite_number(
     field: str,
     *,
     min_val: float | None = None,
+    max_val: float | None = None,
 ) -> float:
     if isinstance(val, bool) or val is None:
         raise ValueError(f"{field} must be a finite number")
@@ -195,6 +196,8 @@ def _require_finite_number(
         raise ValueError(f"{field} must be a finite number")
     if min_val is not None and num < min_val:
         raise ValueError(f"{field} must be >= {min_val}")
+    if max_val is not None and num > max_val:
+        raise ValueError(f"{field} must be <= {max_val}")
     return num
 
 
@@ -761,11 +764,13 @@ def validate_config(cfg: dict[str, Any]) -> list[str]:
                     wh_cfg.get("absence_threshold_s", 180.0),
                     "vision.rules.welcome_home.absence_threshold_s",
                     min_val=0.0,
+                    max_val=86400.0,
                 )
                 _require_finite_number(
                     wh_cfg.get("cooldown_s", 300.0),
                     "vision.rules.welcome_home.cooldown_s",
                     min_val=0.0,
+                    max_val=86400.0,
                 )
 
             al_cfg = rules_cfg.get("auto_leave")
@@ -775,26 +780,31 @@ def validate_config(cfg: dict[str, Any]) -> list[str]:
                     al_cfg.get("threshold_s", 300.0),
                     "vision.rules.auto_leave.threshold_s",
                     min_val=30.0,
+                    max_val=86400.0,
                 )
                 _require_finite_number(
                     al_cfg.get("person_confirm_s", 2.0),
                     "vision.rules.auto_leave.person_confirm_s",
                     min_val=0.0,
+                    max_val=60.0,
                 )
                 _require_finite_number(
                     al_cfg.get("post_leave_guard_s", 20.0),
                     "vision.rules.auto_leave.post_leave_guard_s",
                     min_val=0.0,
+                    max_val=600.0,
                 )
                 _require_finite_number(
                     al_cfg.get("cooldown_s", 600.0),
                     "vision.rules.auto_leave.cooldown_s",
                     min_val=0.0,
+                    max_val=86400.0,
                 )
                 al_warn = _require_finite_number(
                     al_cfg.get("pre_off_warn_s", 60.0),
                     "vision.rules.auto_leave.pre_off_warn_s",
                     min_val=0.0,
+                    max_val=86400.0,
                 )
                 if al_warn > 0.0 and al_warn >= al_thresh:
                     warnings.append(
@@ -813,11 +823,13 @@ def validate_config(cfg: dict[str, Any]) -> list[str]:
                     pet_cfg.get("dwell_s", 1.5),
                     "vision.rules.pet_on_sofa.dwell_s",
                     min_val=0.0,
+                    max_val=600.0,
                 )
                 _require_finite_number(
                     pet_cfg.get("cooldown_s", 45.0),
                     "vision.rules.pet_on_sofa.cooldown_s",
                     min_val=0.0,
+                    max_val=86400.0,
                 )
 
             la_cfg = rules_cfg.get("leave_audit")
@@ -826,6 +838,7 @@ def validate_config(cfg: dict[str, Any]) -> list[str]:
                     la_cfg.get("cooldown_s", 120.0),
                     "vision.rules.leave_audit.cooldown_s",
                     min_val=0.0,
+                    max_val=86400.0,
                 )
 
             fall_cfg = rules_cfg.get("fall_guard")
@@ -834,11 +847,13 @@ def validate_config(cfg: dict[str, Any]) -> list[str]:
                     fall_cfg.get("dwell_s", 2.5),
                     "vision.rules.fall_guard.dwell_s",
                     min_val=0.0,
+                    max_val=600.0,
                 )
                 _require_finite_number(
                     fall_cfg.get("cooldown_s", 120.0),
                     "vision.rules.fall_guard.cooldown_s",
                     min_val=0.0,
+                    max_val=86400.0,
                 )
 
     ai_cfg = cfg.get("ai", {})

@@ -659,6 +659,8 @@ class WebAdminServer:
                 "away_pending": False,
                 "no_person_elapsed_s": 0.0,
                 "auto_leave_remaining_s": None,
+                "auto_leave_enabled": bool((((cfg.get("vision", {}).get("rules") or {}).get("auto_leave") or {}).get("enabled", True))),
+                "auto_leave_threshold_s": float((((cfg.get("vision", {}).get("rules") or {}).get("auto_leave") or {}).get("threshold_s", 300.0))),
                 "auto_leave_paused_reason": "standalone",
                 "post_leave_guard_remaining_s": 0.0,
                 "rules": {
