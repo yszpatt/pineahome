@@ -12,8 +12,9 @@
 | `ha/` | Home Assistant REST 客户端与受保护实体安全门（`protected_entities`） |
 | `ui/` | LVGL/Canvas 主题、页面与叠加层渲染 |
 | `web/` | stdlib HTTP 配置后台、诊断接口、静态前端（`web/static/`） |
+| `assets/` | 静态 UI 切图（`assets/ui/`）、守护模式提示音（`assets/audio/`）与统一参考音色（`assets/voice/`） |
 | `tests/` | 主机端单元测试（与 `maix` 硬件库解耦） |
-| `scripts/` | 本地检查、部署、实机冒烟与 UI 资源生成脚本 |
+| `scripts/` | 本地检查、部署、实机冒烟、语音探针与资源生成脚本 |
 
 ## 常用命令
 
@@ -25,6 +26,9 @@
 ./scripts/deploy.sh --restart             # 同步后经 auto_start.txt 重启 launcher.service
 ./scripts/device_smoke.sh                 # 实机只读冒烟（零控灯、零云端额度）
 ./scripts/device_smoke.sh --with-ai       # 显式开启云端 realtime/llm/vision ask 探测
+./scripts/voice_probe.sh                  # 语音链路只读探针（零外放、零密钥回显）
+./scripts/voice_probe.sh --with-cloud     # 含设备端 devsig 只读云端模型与 VoxCPM2 首包探测
+./scripts/gen_prompt_wavs.py --dry-run    # 预览守护模式静态提示音 WAV 批量生成清单
 ```
 
 - 手工全量单测：`PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -v`
@@ -41,17 +45,20 @@
 - **严禁控制真实电源插座，严禁未经确认操作灯 / 锁**；场景调试动作必须走 `protected_entities` 守卫。
 - 同步必须强制排除：`config.local.yaml`、`data/`、`tmp/`、`tests/`、`scripts/`、`.git`、`.git*`、`__pycache__/`、`*.pyc`、`.DS_Store`。
 
-## MaixCAM2 / MiniCPM-o-5.0 硬件与协议避坑清单（实测）
+## MaixCAM2 / MiniCPM-o-5.5 硬件与协议避坑清单（实测）
 
 - **TTS 播放**：禁用 `maix.audio.Player.play()` 流式播 TTS（会触发 GIL 冻屏并断麦）；改走 `o5-hwref-capture` 或 `aplay -q -D plughw:0,1`。
+- **`o5-hwref-capture` 协议**：stdin 仅接受 5 字节帧头协议（播放帧 `struct.pack('<BI', 0x50, len(chunk)) + chunk`，偶数长度且 ≤ `0xFFFA`；清空缓冲帧 `0x46` + 长度 `0`），严禁直接写入裸 PCM。
+- **守护模式提示音与音色**：默认 `voice.guard_prompt_mode: "static_wav"`（8 条预生成 WAV 存于 `assets/audio/`，规则触发异步播放）；VoxCPM2 统一固定参考音色 `builtin:zh-female-calm.wav`（`assets/voice/`）。
 - **图像对象**：`maix.image.Image` 的 `size` / `mode` 是 callable（需调用取值），且没有 `convert` 方法；编码必须走 `to_jpeg`。
 - **绘制与遮罩**：`draw_rect` 颜色必须传 `image.Color.from_rgb(0,0,0)` 对象；隐私遮罩失败必须 fail-closed，返回 `None`。
-- **MiniCPM-o-5.0 协议**：仅走 `wss://api.modelbest.cn/v1/realtime`（`mode=full_duplex`，配 `modelbest_devsig` 直通）；禁止打 HTTP `/chat/completions`（会返回 404 `lis_route_denied`）。
+- **MiniCPM-o-5.5 协议**：默认实时模型 `MiniCPM-o-5.5`，仅走 `wss://api.modelbest.cn/v1/realtime`（`mode=full_duplex`，配 `modelbest_devsig` 直通）；禁止打 HTTP `/chat/completions`（会返回 404 `lis_route_denied`）。HTTP 回退模型单独配置为 `fallback_http_model`（默认 `MiniCPM-V-4.7-35B-A3B`），绝不复用 realtime 模型 ID。
 - **零图片落盘**：严格禁止图片/视频落盘，`data/` 仅允许 `events.db*`；`MemoryKeyframeRing` 纯内存保存，总量上限 `150KB`。
-- **场景调试绑定**：
+- **场景调试绑定与自动离家**：
   - `scene.leave_home` → 关闭 `light.philips_cn_53515531_bulb_s_2_light`
   - `scene.home_welcome` → 打开 `light.philips_cn_53515531_bulb_s_2_light`
   - 两者均须经 `protected_entities` 守卫，禁止绕过安全门直接调用 HA。
+  - `auto_leave` 采用两级滞回防抖（无人计时 `threshold_s`、双向确认 `person_confirm_s`、关灯前提醒 `pre_off_warn_s`、关灯后静默期 `post_leave_guard_s`），默认测试阈值 `300s`，稳定后可在 Web 后台调整。
 
 ## 提交与验证习惯
 

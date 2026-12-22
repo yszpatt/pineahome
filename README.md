@@ -16,11 +16,16 @@ home_assistant:
 voice:
   asr_url: "http://192.168.9.57:9991/v1"
   speaker_entity: "media_player.living_room_speaker"
+  guard_prompt_mode: "static_wav"        # "off" | "static_wav" | "voxcpm2" | "ha_speaker"
+  tts_ref_audio: "builtin:zh-female-calm.wav"
 
 ai:
-  api_base: "https://api.example.com/v1"
-  api_key: "你的_MiniCPM_API_Key"
-  model: "MiniCPM-V"
+  protocol: "o5_realtime"                # 默认 MiniCPM-o-5.5 实时全双工
+  api_base: "https://api.modelbest.cn/v1"
+  realtime_url: "wss://api.modelbest.cn/v1/realtime"
+  api_key: ""                            # 留空自动使用板载 modelbest_devsig
+  model: "MiniCPM-o-5.5"
+  fallback_http_model: "MiniCPM-V-4.7-35B-A3B"
 
 rooms:
   - id: "living_room"
@@ -41,13 +46,24 @@ rooms:
 
 ## 主机端测试
 
-所有核心逻辑、HA 工具安全门、空间感知规则、语音意图解析与看门狗策略均与 `maix` 硬件库解耦，可在开发机直接运行测试：
+所有核心逻辑、HA 工具安全门、空间感知规则、语音对话协议与看门狗策略均与 `maix` 硬件库解耦，可在开发机直接运行检查：
 
 ```bash
-python3 -m compileall -q .
-python3 -m unittest discover -s tests -v
+./scripts/check.sh          # compileall + node --check + 全量 unittest
+./scripts/check.sh --quick  # 仅 compileall + node --check
 ```
 
-## 上板运行
+## 上板部署与验证
 
-将 `pinea_home/` 同步到设备端 `/maixapp/apps/pinea_home` 后启动 `python3 main.py`（或在 MaixOS 应用桌面点击 **松果智控终端** 图标运行）。
+设备端应用目录为 `/maixapp/apps/pinea_home`，Web 配置后台位于 `http://<设备IP>:8088`（默认 `192.168.9.32:8088`）：
+
+```bash
+./scripts/deploy.sh --dry-run   # 预览同步清单与 config.local.yaml stat，不写入设备
+./scripts/deploy.sh --restart   # 同步并重启 launcher.service
+./scripts/device_smoke.sh       # 实机只读冒烟（零控灯、零云端额度）
+./scripts/voice_probe.sh        # 语音链路只读探针（零外放、零密钥回显）
+```
+
+也可在 MaixOS 应用桌面点击 **松果智控终端** 图标运行。如需重新生成守护模式静态提示音 WAV，可运行 `./scripts/gen_prompt_wavs.py --dry-run` 预览。
+
+完整运维与安全规范见 [AGENTS.md](./AGENTS.md)。

@@ -33,8 +33,11 @@
 2. **语音识别（ASR）**：16kHz 单声道 PCM 录音（带静音尾判提前结束与互斥锁），编码 WAV POST 至局域网 SenseVoice 服务（`http://192.168.9.57:9991/v1/audio/transcriptions`）。
 3. **双层意图解析与工具执行（Intent Agent）**：
    - **L1 局域网/离线快路径**：中文规则解析器零延迟匹配“打开/关闭客厅灯”“空调调到25度”“打开窗帘”“启动观影模式”“开启隐私模式”“补光灯60%”等高频口令，外网断开时照常可用；
-   - **L2 云端多模态 Tool Calling**：对于复杂组合指令或带视觉问句（如“看看沙发上是谁”“帮我把客厅弄成适合看电影的状态”），在启用 VLM Key 且未处于隐私模式时按需截取单帧画面，经 OpenAI 兼容 `/chat/completions` 接口调用 `HAToolExecutor` 工具集执行。
-4. **播报路由（TTSRouter）**：本机 1W 扬声器负责近场提示音与交互确认；当存在高优先级客厅告警（如宠物上沙发）且 HA 在线、已配置客厅智能音箱实体时，通过 HA TTS 服务自动转发到客厅音箱播报并同步屏幕提示卡。
+   - **L2 云端多模态实时全双工 / Tool Calling**：默认经 `wss://api.modelbest.cn/v1/realtime`（`MiniCPM-o-5.5`，`mode=full_duplex`，`input_mode=fc_duplex`）提供听+看+说全双工对话与 `HAToolExecutor` 工具调用，留空 API Key 时自动使用板载 `modelbest_devsig` 直通；同时保留 HTTP 回退模型（`fallback_http_model`，默认 `MiniCPM-V-4.7-35B-A3B`）与旧版 ASR/离线规则兜底。
+   - **双工音频采集与回放**：通过 `o5-hwref-capture`（`hwref_route=3`、`48kHz` 播音重采样）使用 5 字节帧头协议（播放帧 `0x50`、清空缓冲帧 `0x46`）串行传输 PCM，并与录音/提示音共享仲裁锁避免竞态。
+4. **播报路由（TTSRouter）与守护模式提示音**：
+   - 守护模式提示音（`voice.guard_prompt_mode`）支持 `"static_wav"`（默认，预生成 8 条 PCM16 WAV 存于 `assets/audio/` 经 `aplay -q -D plughw:0,1` 异步播报）、`"voxcpm2"`（流式合成，统一固定参考音色 `builtin:zh-female-calm.wav`）、`"ha_speaker"` 与 `"off"`；
+   - 高优先级客厅告警且 HA 在线时，可联动转发至客厅智能音箱播报并同步屏幕提示卡。
 5. **高危动作安全分级**：门锁解锁、安防撤防（`lock.unlock`、`alarm_control_panel.alarm_disarm` 等）默认拦截并弹出屏幕二次确认卡，确认后才执行。
 
 ### 模块 C：客厅空间主动感知引擎（三级端云协同流水线）
@@ -44,11 +47,14 @@
 | **L2 多模态深度复核** | MiniCPM-V / MiniCPM-o API | 仅当 L1 命中规则且冷却期已过时，上传单帧关键图 + HA 上下文做 JSON 结构化复核 | 区分“宠物睡觉 vs 啃咬抓挠沙发”“弯腰拿东西 vs 跌倒”；受每日额度预算保护 |
 | **L3 局域网执行联动** | 本地 Agent + HA | 触发迎宾场景、音箱语音劝阻、离家忘关灯/窗提醒、HA 手机通知推送 | 全链路局域网毫秒级执行；单规则独立冷却防重复打扰 |
 
-**首批内置 4 项感知规则（均可在“感知”页独立启停）**：
-1. `welcome_home`（玄关/客厅迎宾）：离开超过 `absence_threshold_s`（默认 180 秒）后重新检测到人进入，触发回家问候/迎宾场景；
-2. `pet_on_sofa`（宠物上沙发劝阻）：宠物检测框持续进入客厅 `sofa` ROI 超过 `dwell_s`（默认 1.5 秒）→ L2 复核确认 → 语音劝阻 + 屏幕告警 + 可选 HA 通知；
-3. `leave_audit`（离家防呆巡检）：触发离家模式时自动检查客厅/全屋未关闭灯光与开窗传感器并语音/屏幕提示；
-4. `fall_guard`（跌倒看护，默认关闭可手动开启）：人体框宽高比呈横卧且位于画面下部持续 `dwell_s`（默认 2.5 秒）→ L2 复核确认 → 主动告警。
+**内置 5 项感知规则（均可在“感知”页或 Web 后台独立启停）**：
+1. `welcome_home`（玄关/客厅迎宾）：离开超过 `absence_threshold_s`（默认 180 秒）后重新检测到人进入（或 `away → home` 双向确认），触发回家问候/迎宾场景；
+2. `auto_leave`（自动离家，两级滞回）：客厅持续无人超过 `threshold_s`（默认测试值 300 秒，稳定后建议 1800 秒）后自动进入 `away` 守护并触发离家场景；支持关灯前提醒（`pre_off_warn_s`）、双向防抖确认（`person_confirm_s`）、关灯后曝光跳变静默期（`post_leave_guard_s`）、冷却时长（`cooldown_s`）、仅跟踪人忽略宠物（`ignore_pets`）以及夜间/静音时段暂停；
+3. `pet_on_sofa`（宠物上沙发劝阻）：宠物检测框持续进入客厅 `sofa` ROI 超过 `dwell_s`（默认 1.5 秒）→ L2 复核确认 → 语音劝阻 + 屏幕告警 + 可选 HA 通知；
+4. `leave_audit`（离家防呆巡检）：触发离家模式时自动检查客厅/全屋未关闭灯光与开窗传感器并语音/屏幕提示；
+5. `fall_guard`（跌倒看护，默认关闭可手动开启）：人体框宽高比呈横卧且位于画面下部持续 `dwell_s`（默认 2.5 秒）→ L2 复核确认 → 主动告警。
+
+> **零图片落盘约束**：视觉关键帧仅存纯内存 `MemoryKeyframeRing`（上限 `150KB`），`data/` 目录仅允许持久化 `events.db*` 事件记录；隐私遮罩绘制异常时强制 fail-closed。
 
 ### 模块 D：Home Assistant 双向集成（Phase 1 + Phase 2 演进）
 - **Phase 1（当前交付）**：HA REST + WebSocket 客户端，覆盖状态实时订阅、设备控制、场景触发、Webhook 调用与手机通知推送。
@@ -99,44 +105,68 @@
 
 ```text
 pinea_home/
-├── DESIGN.md / README.md / app.yaml / config.yaml / icon.png
+├── AGENTS.md / DESIGN.md / README.md / app.yaml / config.yaml / icon.png
 ├── config.py               # 分层配置合并（config.yaml + config.local.yaml + 环境变量）
 ├── hardware.py             # BusyGuard / B25 补光灯 / A6 状态灯 / Func 键手势识别
 ├── main.py                 # 640×480 主循环、服务编排、待机与安全退出
+├── assets/
+│   ├── audio/              # 8 条预生成守护模式静态提示音 WAV
+│   ├── ui/                 # 640×480 预渲染 UI 切图与图标
+│   └── voice/              # 统一固定参考音色（zh-female-calm.wav）
 ├── core/
+│   ├── alert_dispatcher.py # 告警分发、静音时段与异步语音/HA 通知路由
 │   ├── event_bus.py        # 线程安全发布订阅总线
+│   ├── modelbest_auth.py   # ModelBest devsig 直通与 Bearer 鉴权
+│   ├── o5_protocol.py      # MiniCPM-o 实时 WS 握手签名、编解码与重采样
 │   ├── state_store.py      # 全局状态唯一数据源 + dirty 渲染通知
 │   └── watchdog.py         # 系统遥测、温控迟滞降频、三态网络降级评估
 ├── ha/
 │   ├── client.py           # HA WebSocket 实时订阅 + REST 轮询回退 + 服务调用
-│   └── tools.py            # Agent 工具集 Schema + 高危动作二次确认守卫
+│   └── tools.py            # Agent 工具集 Schema + protected_entities 高危守卫
 ├── vision/
-│   ├── rules.py            # 确定性 ROI / 驻留 / 冷却 / 离家巡检规则引擎
-│   ├── vlm_client.py       # OpenAI 兼容 MiniCPM-V/o 复核客户端 + 日预算控制
-│   └── pipeline.py         # 单实例 Camera + AX630C NPU 管线（严格响应隐私模式）
+│   ├── event_store.py      # SQLite 感知事件库（data/events.db，不存图片）
+│   ├── motion.py           # 轻量网格运动检测
+│   ├── rules.py            # 确定性 ROI / 滞回自动离家 / 驻留 / 冷却 / 离家巡检规则引擎
+│   ├── vlm_client.py       # 多模态复核客户端 + 日预算控制
+│   └── pipeline.py         # 单实例 Camera + 内存关键帧环 + AX630C NPU 管线（严格响应隐私模式）
 ├── voice/
-│   ├── audio_mgr.py        # 16kHz 互斥录音/播音 + WAV 编码 + 反馈提示音
+│   ├── audio_mgr.py        # 音频互斥仲裁、16kHz 录音/WAV 编码、aplay 播放与反馈提示音
 │   ├── asr_client.py       # 局域网 SenseVoice ASR 客户端
-│   ├── tts_router.py       # 本机提示 + HA 客厅智能音箱 TTS 转发路由
-│   └── intent_agent.py     # 中文离线规则快解析 + 多模态 LLM Tool Calling
-└── ui/
-    ├── theme.py            # Night Mode 调色板、卡片/按钮原语与 HitMap 命中测试
-    ├── screens/            # standby.py / home.py / devices.py / vision.py / system.py
-    └── overlays/           # voice_overlay.py / alert_toast.py
+│   ├── duplex_audio.py     # o5-hwref-capture 5 字节帧头协议双工后端与回声管理
+│   ├── intent_agent.py     # 中文离线规则快解析 + 多模态 Tool Calling 兜底
+│   ├── kws_worker.py       # 离线唤醒词监听
+│   ├── o5_realtime_session.py # MiniCPM-o-5.5 实时全双工会话状态机
+│   ├── offline_asr.py      # 板载离线 ASR
+│   ├── tts_router.py       # 守护提示音（static_wav / voxcpm2 / ha_speaker）路由
+│   ├── voice_ref.py        # 统一参考音色加载与 data URI 封装
+│   └── voxcpm_client.py    # VoxCPM2 SSE 流式合成客户端
+├── ui/
+│   ├── theme.py            # Night Mode 调色板、卡片/按钮原语与 HitMap 命中测试
+│   ├── screens/            # standby.py / home.py / devices.py / scenes.py / vision.py / system.py
+│   └── overlays/           # voice_overlay.py / device_sheet.py / alert_toast.py
+├── web/
+│   ├── server.py           # stdlib HTTP 配置后台与 /api/* 路由（端口 8088）
+│   ├── diagnostics.py      # HA / ASR / LLM / Realtime / TTS 诊断探测
+│   └── static/             # 配置后台静态前端（index.html / app.js / style.css）
+├── scripts/                # check.sh / deploy.sh / device_smoke.sh / voice_probe.sh / gen_prompt_wavs.py
+└── tests/                  # 主机端单元测试（与 maix 硬件库解耦）
 ```
 
 ---
 
 ## 5. 分阶段实施路线与部署说明
 
-- **Phase 1（MVP — 本次落盘实现）**：
-  完整目录骨架、640×480 5 视图 + 3 浮层触控 UI、`Func` 三手势、HA REST+WS 双向控制与安全确认门、SenseVoice 语音控制与离线规则、L1/L2/L3 空间感知闭环、温控看门狗与全套主机端单元测试。
-- **Phase 2（双向 MQTT & 历史回溯）**：
-  新增 `ha/mqtt_bridge.py` 接入 Mosquitto 实现 MQTT Discovery 反向发现、本地告警截图轮转存储。
-- **Phase 3（实时语音打断与排母外设）**：
-  MiniCPM-o 流式语音交互、`UART2` 毫米波雷达唤醒、`I2C` 温湿度传感器。
+- **Phase 1（MVP — 已交付）**：
+  完整目录骨架、640×480 触控 UI、`Func` 三手势、HA REST+WS 双向控制与安全确认门、SenseVoice 语音控制与离线规则、L1/L2/L3 空间感知闭环（含运动检测、`events.db` 事件库、内存关键帧环、`auto_leave` 两级滞回自动离家）、Web 配置后台（8088）、温控看门狗与主机端单元测试。
+- **Phase 1.5（实时全双工与守护语音 — 已交付）**：
+  接入 `MiniCPM-o-5.5` 实时全双工语音/视觉对话（`o5-hwref-capture` 5 字节帧头协议 + `fc_duplex` 工具调用）、守护模式静态提示音（8 条 WAV）与 `VoxCPM2` 统一参考音色合成、音频互斥仲裁与实机语音探针脚本（`voice_probe.sh`）。
+- **Phase 2（双向 MQTT & 历史回溯 — 规划中）**：
+  新增 `ha/mqtt_bridge.py` 接入 Mosquitto 实现 MQTT Discovery 反向发现。
+- **Phase 3（排母外设扩展 — 规划中）**：
+  `UART2` 毫米波雷达唤醒、`I2C` 温湿度传感器、`PWM4/5` 双轴巡检云台。
 
 ### 上板部署与凭证配置
-1. 复制并创建 `pinea_home/config.local.yaml`（已被 `.gitignore` 忽略），填入 HA 长期访问令牌（Long-Lived Access Token）、真实 `entity_id` 以及可选的 MiniCPM API Key；
-2. 打包或 `scp -r pinea_home root@<松果CAM_IP>:/maixapp/apps/pinea_home`；
-3. 主机端先跑 `python3 -m unittest discover -s tests -v` 验证逻辑无误后再上板联调。
+1. 创建 `pinea_home/config.local.yaml`（已被 `.gitignore` 忽略），填入 HA 长期访问令牌（Long-Lived Access Token）、真实 `entity_id` 以及可选的 API Key（留空可直通板载 `modelbest_devsig`）；
+2. 主机端先跑 `./scripts/check.sh` 确认编译、JS 语法与全量单元测试通过；
+3. 使用 `./scripts/deploy.sh --dry-run` 预览同步清单，确认后执行 `./scripts/deploy.sh --restart` 同步至 `/maixapp/apps/pinea_home` 并重启应用；
+4. 使用 `./scripts/device_smoke.sh` 与 `./scripts/voice_probe.sh` 执行只读冒烟与语音链路探针验证。
