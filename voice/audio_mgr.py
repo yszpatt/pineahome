@@ -492,13 +492,17 @@ class AudioManager:
             return None
         return found
 
-    def ensure_speaker_ready(self) -> bool:
-        """Apply conservative TX digital gain and unmute DAC once per gain setting."""
+    def ensure_speaker_ready(self, *, force: bool = False) -> bool:
+        """Apply conservative TX digital gain and unmute DAC safely.
+
+        Pass ``force=True`` at session open so an externally re-muted DAC
+        (``DAC MUTE: on``) is always cleared even when the gain value is unchanged.
+        """
         if not self.local_speaker_enabled or not self.auto_unmute_dac:
             return False
-        if self._dac_ready_gain == self.local_speaker_gain:
+        if not force and self._dac_ready_gain == self.local_speaker_gain:
             return True
-        if self._dac_unavailable and self._amixer_runner is None:
+        if not force and self._dac_unavailable and self._amixer_runner is None:
             return False
         res = ensure_dac_playback_ready(
             self.local_speaker_gain,

@@ -483,6 +483,59 @@ class O5RealtimeSessionTests(unittest.TestCase):
         sess.stop("user_stop")
         self.assertTrue(_wait_until(lambda: not sess.is_running))
 
+    def test_multi_turn_resets_previous_reply_after_listen_and_ignores_empty_delta(self) -> None:
+        cfg = _make_cfg(idle_timeout_s=3.0, max_session_s=5.0)
+        store = StateStore(cfg)
+        ws = MockWS(_ready_responder)
+        audio = MockAudio()
+        replies: list[str] = []
+        sess = O5RealtimeSession(
+            cfg,
+            store=store,
+            ws_connect=MockConnector(ws),
+            audio_pipeline=audio,
+            on_reply=lambda text: replies.append(text),
+            manage_wake=False,
+        )
+        sess.start()
+        self.assertTrue(_wait_until(lambda: sess.was_ready))
+        # Initial listen before turn 1
+        ws.push({"type": "response.output.delta", "kind": "listen"})
+        # Turn 1: empty delta ignored, two text deltas + per-unit done concatenate properly
+        ws.push({"type": "response.output.delta", "kind": "text", "text": ""})
+        ws.push({"type": "response.output.delta", "kind": "text", "text": "你好，"})
+        ws.push({"type": "response.done", "text": ""})
+        ws.push({"type": "response.output.delta", "kind": "text", "text": "我是助手。"})
+        self.assertTrue(_wait_until(lambda: sess.reply_text == "你好，我是助手。"))
+        # Turn end: listen keeps previous text visible until next turn produces output
+        ws.push({"type": "response.output.delta", "kind": "listen"})
+        self.assertTrue(_wait_until(lambda: sess.state == "listening"))
+        self.assertEqual(sess.reply_text, "你好，我是助手。")
+        # Empty text delta in turn 2 must NOT clear or flip back to speaking
+        ws.push({"type": "response.output.delta", "kind": "text", "text": ""})
+        time.sleep(0.05)
+        self.assertEqual(sess.reply_text, "你好，我是助手。")
+        self.assertEqual(sess.state, "listening")
+        # Turn 2 first non-empty text replaces turn 1 completely
+        ws.push({"type": "response.output.delta", "kind": "text", "text": "今天晴天。"})
+        self.assertTrue(_wait_until(lambda: sess.reply_text == "今天晴天。"))
+        self.assertEqual(store.snapshot()["voice_status"]["reply"], "今天晴天。")
+        # Turn 2 -> Listen -> Turn 3 audio arriving before text clears old reply immediately
+        ws.push({"type": "response.output.delta", "kind": "listen"})
+        self.assertTrue(_wait_until(lambda: sess.state == "listening"))
+        pcm = struct.pack("<8h", *([500] * 8))
+        ws.push({"type": "response.output.delta", "kind": "audio", "audio": base64.b64encode(pcm).decode()})
+        self.assertTrue(_wait_until(lambda: len(audio.writes) >= 1 and sess.reply_text == ""))
+        self.assertEqual(store.snapshot()["voice_status"]["reply"], "")
+        ws.push({"type": "response.output.delta", "kind": "text", "text": "第三轮回复"})
+        self.assertTrue(_wait_until(lambda: sess.reply_text == "第三轮回复"))
+        # Barge-in clears reply immediately
+        audio.playing = True
+        audio.mic_db = -10.0
+        self.assertTrue(_wait_until(lambda: sess.reply_text == "" and store.snapshot()["voice_status"]["reply"] == ""))
+        sess.stop("user_stop")
+        self.assertTrue(_wait_until(lambda: not sess.is_running))
+
     def test_connect_failure_resumes_wake_and_budget_fail_closed(self) -> None:
         cfg = _make_cfg()
         wake = FakeWake()
@@ -594,6 +647,159 @@ class O5RealtimeSessionTests(unittest.TestCase):
         self.assertAlmostEqual(store_ok.snapshot()["voice_status"]["mic_db"], -22.4, places=1)
         sess_ok.stop("user_stop")
         self.assertTrue(_wait_until(lambda: not sess_ok.is_running))
+
+    def test_hwref_framing_flush_and_force_dac_unmute(self) -> None:
+        from types import SimpleNamespace
+        from voice.audio_mgr import AudioManager
+        from voice.duplex_audio import (
+            HWREF_FLUSH_FRAME,
+            HwRefCaptureBackend,
+            encode_hwref_play_frames,
+        )
+
+        # Play frame encoding: splits >4800B chunks, trims odd byte, exact '<BI' header.
+        framed = encode_hwref_play_frames(b"\x01\x02" * 2500 + b"\x99")
+        self.assertEqual(framed[:5], b"P" + (4800).to_bytes(4, "little"))
+        self.assertEqual(framed[4805:4810], b"P" + (200).to_bytes(4, "little"))
+        self.assertEqual(len(framed), 5 + 4800 + 5 + 200)
+
+        # flush() sends 5-byte 'F' control frame without killing a healthy helper.
+        written = bytearray()
+
+        class FakeStdin:
+            def write(self, data: bytes) -> None:
+                written.extend(data)
+
+            def flush(self) -> None:
+                pass
+
+            def close(self) -> None:
+                pass
+
+        hw = HwRefCaptureBackend(Path("/bin/true"))
+        hw.open = MagicMock(side_effect=AssertionError("flush must not respawn live hwref"))
+        hw._proc = SimpleNamespace(stdin=FakeStdin(), poll=lambda: None)
+        hw._ever_opened = True
+        hw.flush()
+        self.assertEqual(bytes(written), HWREF_FLUSH_FRAME)
+        hw.open.assert_not_called()
+
+        # ensure_speaker_ready(force=True) re-runs amixer even when gain is cached.
+        calls: list[list[str]] = []
+
+        def fake_amixer(cmd, **_kwargs):
+            calls.append(list(cmd))
+            return SimpleNamespace(returncode=0)
+
+        mgr = AudioManager(
+            {"voice": {"local_speaker_enabled": True, "local_speaker_gain": 20}},
+            amixer_runner=fake_amixer,
+        )
+        self.assertTrue(mgr.ensure_speaker_ready())
+        self.assertEqual(len(calls), 3)
+        self.assertTrue(mgr.ensure_speaker_ready())
+        self.assertEqual(len(calls), 3)
+        self.assertTrue(mgr.ensure_speaker_ready(force=True))
+        self.assertEqual(len(calls), 6)
+        self.assertEqual(calls[-1], ["amixer", "-q", "sset", "DAC MUTE", "off"])
+
+    def test_committed_action_fallback_and_tool_bool_coercion(self) -> None:
+        from ha.tools import _coerce_bool_param
+        from voice.o5_realtime_session import _default_system_prompt, _parse_committed_device_action
+
+        # Strict bool coercion prevents "false" string from turning lights ON.
+        self.assertFalse(_coerce_bool_param("false"))
+        self.assertFalse(_coerce_bool_param("0"))
+        self.assertFalse(_coerce_bool_param("off"))
+        self.assertFalse(_coerce_bool_param(False))
+        self.assertTrue(_coerce_bool_param("true"))
+        self.assertTrue(_coerce_bool_param(True))
+
+        cfg = _make_cfg()
+        cfg = deep_merge(
+            cfg,
+            {
+                "rooms": [
+                    {
+                        "id": "living_room",
+                        "name": "客厅",
+                        "devices": [
+                            {
+                                "entity_id": "light.philips_cn_53515531_bulb_s_2_light",
+                                "name": "沙发灯",
+                                "type": "light",
+                                "aliases": ["沙发灯", "客厅灯", "主灯"],
+                            },
+                            {
+                                "entity_id": "lock.front_door_lock",
+                                "name": "门锁",
+                                "type": "lock",
+                                "aliases": ["门锁"],
+                            },
+                        ],
+                    }
+                ]
+            },
+        )
+        # System prompt includes aliases so model knows "客厅灯"/"主灯".
+        prompt = _default_system_prompt(cfg)
+        self.assertIn("客厅灯", prompt)
+        self.assertIn("主灯", prompt)
+
+        # Positive commitment parses correctly.
+        self.assertEqual(
+            _parse_committed_device_action("好的，这就为您关闭沙发灯。", cfg),
+            ("ha_control_light", {"entity_id": "light.philips_cn_53515531_bulb_s_2_light", "on": False}),
+        )
+        self.assertEqual(
+            _parse_committed_device_action("好的，已为您打开客厅灯。", cfg),
+            ("ha_control_light", {"entity_id": "light.philips_cn_53515531_bulb_s_2_light", "on": True}),
+        )
+        # Negations and high-risk locks must NOT fire via fallback.
+        self.assertIsNone(_parse_committed_device_action("好的，不关闭沙发灯。", cfg))
+        self.assertIsNone(_parse_committed_device_action("好的，这就为您打开门锁。", cfg))
+        self.assertIsNone(_parse_committed_device_action("今天天气很不错。", cfg))
+
+        # End-to-end session: ListenEvent triggers fallback ONLY when no native tool_call ran.
+        store = StateStore(cfg)
+        tools = MagicMock()
+        tools.execute.return_value = {"ok": True}
+        ws = MockWS(_ready_responder)
+        sess = O5RealtimeSession(
+            cfg,
+            store=store,
+            tools=tools,
+            ws_connect=MockConnector(ws),
+            audio_pipeline=MockAudio(),
+            manage_wake=False,
+        )
+        sess.start()
+        self.assertTrue(_wait_until(lambda: sess.was_ready))
+        ws.push({"type": "response.output.delta", "kind": "text", "text": "好的，这就为您关闭沙发灯。"})
+        ws.push({"type": "response.output.delta", "kind": "listen"})
+        self.assertTrue(_wait_until(lambda: tools.execute.called, timeout=1.5))
+        tools.execute.assert_called_once_with(
+            "ha_control_light",
+            {"entity_id": "light.philips_cn_53515531_bulb_s_2_light", "on": False},
+        )
+        sess.stop("user_stop")
+        self.assertTrue(_wait_until(lambda: not sess.is_running))
+
+    def test_state_store_vision_loop_flags_and_dirty_throttling(self) -> None:
+        cfg = _make_cfg()
+        store = StateStore(cfg)
+        store.set_active_tab(0)
+        store.consume_dirty()
+        # High-frequency jitter on non-vision tab must NOT mark UI dirty.
+        store.update_vision(fps=4.2, motion_score=0.02, mean_luma=0.51)
+        self.assertFalse(store.consume_dirty())
+        # Semantic state change DOES mark UI dirty.
+        store.update_vision(person_present=True)
+        self.assertTrue(store.consume_dirty())
+        # O(1) vision loop flags reflect state accurately.
+        store.update_health({"throttled": True})
+        store.update_voice(open=True)
+        self.assertEqual(store.vision_loop_flags(), (False, True, True, True))
 
 
 class ControllerVoiceFallbackTests(unittest.TestCase):

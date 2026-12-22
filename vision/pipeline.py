@@ -95,7 +95,11 @@ class VisionPipeline:
         self._cam_lock = threading.Lock()
         self._privacy_lock = threading.Lock()
         self._privacy_epoch = 0
-        self._last_privacy_mode = bool(self.store.snapshot().get("privacy_mode", False))
+        self._last_privacy_mode = bool(
+            self.store.is_privacy_mode()
+            if hasattr(self.store, "is_privacy_mode")
+            else self.store.snapshot().get("privacy_mode", False)
+        )
         self._cam = None
         self._detector = None
         self._detector_mode = "init"  # npu | motion | unavailable
@@ -191,7 +195,11 @@ class VisionPipeline:
             return self._privacy_epoch
 
     def _privacy_state(self) -> tuple[bool, int]:
-        priv = bool(self.store.snapshot().get("privacy_mode", False))
+        priv = (
+            bool(self.store.is_privacy_mode())
+            if hasattr(self.store, "is_privacy_mode")
+            else bool(self.store.snapshot().get("privacy_mode", False))
+        )
         epoch = self._privacy_transition(priv)
         return priv, epoch
 
@@ -250,7 +258,10 @@ class VisionPipeline:
             elif self._last_summary_rule_id == "":
                 try:
                     cur = str(
-                        (self.store.snapshot().get("vision_status") or {}).get("last_summary") or ""
+                        self.store.get_vision_field("last_summary", "")
+                        if hasattr(self.store, "get_vision_field")
+                        else (self.store.snapshot().get("vision_status") or {}).get("last_summary")
+                        or ""
                     )
                 except Exception:
                     cur = ""
@@ -422,7 +433,15 @@ class VisionPipeline:
             self._fps = 0.0
         self.frame_ring.clear()
         self.motion.reset()
-        mode = "privacy" if self.store.snapshot()["privacy_mode"] else "idle"
+        mode = (
+            "privacy"
+            if (
+                self.store.is_privacy_mode()
+                if hasattr(self.store, "is_privacy_mode")
+                else self.store.snapshot()["privacy_mode"]
+            )
+            else "idle"
+        )
         self.store.update_vision(active=False, mode=mode, fps=0.0, detections=[])
 
     def get_latest_preview_frame(self) -> Any:
@@ -921,7 +940,11 @@ class VisionPipeline:
             and trig.meta.get("turn_on_light") is False
         )
         if trig.scene_id and not skip_scene:
-            if self.store.snapshot().get("privacy_mode"):
+            if (
+                self.store.is_privacy_mode()
+                if hasattr(self.store, "is_privacy_mode")
+                else self.store.snapshot().get("privacy_mode")
+            ):
                 logger.info(
                     "Vision rule %s scene %s skipped: privacy_mode active",
                     trig.rule_id,
@@ -949,7 +972,11 @@ class VisionPipeline:
 
     def trigger_manual_review(self) -> None:
         """Allow user on Vision tab to request an on-demand VLM living-room summary."""
-        if self.store.snapshot()["privacy_mode"]:
+        if (
+            self.store.is_privacy_mode()
+            if hasattr(self.store, "is_privacy_mode")
+            else self.store.snapshot()["privacy_mode"]
+        ):
             self.store.push_alert("隐私模式中", "请先关闭隐私模式再进行画面复核", severity="warning", source="vision")
             return
         status = self.submit_task(
@@ -1050,9 +1077,16 @@ class VisionPipeline:
     def _loop(self) -> None:
         while not self._stop.is_set():
             loop_start_mono = time.monotonic()
-            snap = self.store.snapshot()
-            self._privacy_transition(bool(snap["privacy_mode"]))
-            if snap["privacy_mode"]:
+            if hasattr(self.store, "vision_loop_flags"):
+                privacy_mode, screen_awake, throttled, voice_open = self.store.vision_loop_flags()
+            else:
+                snap = self.store.snapshot()
+                privacy_mode = bool(snap["privacy_mode"])
+                screen_awake = bool(snap["screen_awake"])
+                throttled = bool((snap.get("health") or {}).get("throttled", False))
+                voice_open = bool((snap.get("voice_status") or {}).get("open", False))
+            self._privacy_transition(privacy_mode)
+            if privacy_mode:
                 self.frame_ring.clear()
                 if self._cam is not None:
                     self.close_camera()
@@ -1111,7 +1145,7 @@ class VisionPipeline:
                     logger.debug("Motion analysis failed: %s", exc)
 
             if person_present and self.cfg.get("device", {}).get("auto_wake_on_presence", True):
-                if not snap["screen_awake"]:
+                if not screen_awake:
                     self.store.set_screen_awake(True)
 
             self.store.update_vision(
@@ -1200,8 +1234,16 @@ class VisionPipeline:
                 post_leave_guard_remaining_s=rule_st["post_leave_guard_remaining_s"],
             )
 
-            throttled = bool(snap["health"].get("throttled", False))
-            target_fps = 1 if throttled else (self.active_fps if (person_present or pet_present) else self.idle_fps)
+            # Throttle NPU/camera loop during active voice dialog to preserve audio/WS responsiveness.
+            target_fps = (
+                1
+                if throttled
+                else (
+                    2
+                    if voice_open
+                    else (self.active_fps if (person_present or pet_present) else self.idle_fps)
+                )
+            )
             elapsed_s = time.monotonic() - loop_start_mono
             self._stop.wait(self._compute_loop_sleep_s(target_fps, elapsed_s))
 

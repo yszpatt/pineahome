@@ -42,6 +42,37 @@ ALSA_PLAY_DEVICE = "plughw:0,1"
 DEFAULT_HWREF_ROUTE = 3
 DEFAULT_HWREF_PLAY_RATE = 48000
 UNIT_BYTES_16K = UNIT_BYTES_16K_PCM16
+HWREF_FRAME_PLAY = 0x50  # b'P': play 24kHz mono S16_LE PCM frame
+HWREF_FRAME_FLUSH = 0x46  # b'F': flush queued playback buffer
+HWREF_FLUSH_FRAME = struct.pack("<BI", HWREF_FRAME_FLUSH, 0)
+HWREF_MAX_FRAME_PAYLOAD = 0xFFFA  # even length <= 0xFFFB (65531B) accepted by o5-hwref-capture
+HWREF_CHUNK_BYTES = 4800  # 100ms @ 24kHz S16_LE mono
+
+
+def encode_hwref_play_frames(
+    pcm16: bytes | bytearray,
+    *,
+    max_chunk_bytes: int = HWREF_CHUNK_BYTES,
+) -> bytes:
+    """Wrap raw 24kHz mono S16_LE PCM in o5-hwref-capture's 5-byte framed stdin protocol.
+
+    Each frame is ``struct.pack('<BI', 0x50, len(chunk)) + chunk`` with an even payload
+    length <= 65530 bytes (``o5-hwref-capture`` rejects raw unframed PCM on stdin).
+    """
+    raw = bytes(pcm16 or b"")
+    if len(raw) % 2:
+        raw = raw[:-1]
+    if not raw:
+        return b""
+    limit = max(2, min(HWREF_MAX_FRAME_PAYLOAD, int(max_chunk_bytes)))
+    if limit % 2:
+        limit -= 1
+    out = bytearray()
+    for off in range(0, len(raw), limit):
+        chunk = raw[off : off + limit]
+        out.extend(struct.pack("<BI", HWREF_FRAME_PLAY, len(chunk)))
+        out.extend(chunk)
+    return bytes(out)
 
 
 def _scale_pcm16(pcm: bytes, gain: float) -> bytes:
@@ -162,6 +193,7 @@ class HwRefCaptureBackend(AudioBackendBase):
         self.upsample_stdin_to_play_rate = bool(upsample_stdin_to_play_rate)
         self._proc: subprocess.Popen[bytes] | None = None
         self._lock = threading.Lock()
+        self._stdin_lock = threading.Lock()
         self._play_until = 0.0
         self._write_q: queue.Queue[bytes | None] = queue.Queue(maxsize=64)
         self._write_stop = threading.Event()
@@ -190,9 +222,11 @@ class HwRefCaptureBackend(AudioBackendBase):
                     self._stderr_tail.append(line)
                     if len(self._stderr_tail) > 10:
                         del self._stderr_tail[:-10]
-                    if "AX_AI_GetFrame" in line or "failed" in line.lower() or "error" in line.lower():
+                    if "bad stdin" in line.lower() or "AX_AI_GetFrame" in line or "failed" in line.lower() or "error" in line.lower():
                         self.last_error = line
-                logger.debug("o5-hwref-capture stderr: %s", line)
+                        logger.warning("o5-hwref-capture stderr: %s", line)
+                    else:
+                        logger.debug("o5-hwref-capture stderr: %s", line)
         except Exception:
             pass
 
@@ -389,11 +423,15 @@ class HwRefCaptureBackend(AudioBackendBase):
                 proc = self._proc
         if proc is None or proc.stdin is None:
             return
+        framed = encode_hwref_play_frames(chunk)
+        if not framed:
+            return
         try:
-            proc.stdin.write(chunk)
-            proc.stdin.flush()
+            with self._stdin_lock:
+                proc.stdin.write(framed)
+                proc.stdin.flush()
         except (BrokenPipeError, OSError, ValueError) as exc:
-            logger.debug("o5-hwref-capture write failed (%s); resetting process", exc)
+            logger.warning("o5-hwref-capture write failed (%s); resetting process", exc)
             self.last_error = str(exc)
             self._reset_proc(proc)
 
@@ -447,15 +485,32 @@ class HwRefCaptureBackend(AudioBackendBase):
                 pass
 
     def flush(self) -> None:
-        should_reopen = self.available
         try:
             while True:
                 self._write_q.get_nowait()
         except queue.Empty:
             pass
+        with self._lock:
+            self._resample_prev_sample = None
+            proc = self._proc
+            alive = proc is not None and proc.poll() is None and proc.stdin is not None
+            crashed = self.crashed
+        self._play_until = 0.0
+        if alive and not crashed and proc is not None and proc.stdin is not None:
+            try:
+                with self._stdin_lock:
+                    proc.stdin.write(HWREF_FLUSH_FRAME)
+                    proc.stdin.flush()
+                return
+            except (BrokenPipeError, OSError, ValueError) as exc:
+                logger.warning("o5-hwref-capture flush frame failed (%s); restarting helper", exc)
+                self.last_error = str(exc)
+                self._reset_proc(proc)
+        should_reopen = self.available and not self._closing
+        if not should_reopen:
+            return
         self.close()
-        if should_reopen:
-            self.open()
+        self.open()
 
     def is_playing(self) -> bool:
         with self._lock:
@@ -495,6 +550,7 @@ class SubbandAplayBackend(AudioBackendBase):
         self._play_thread: threading.Thread | None = None
         self._stop = threading.Event()
         self._lock = threading.Lock()
+        self._stdin_lock = threading.Lock()
         self._play_until = 0.0
         self._opened = False
         self.available = True
@@ -959,7 +1015,12 @@ class DuplexAudioPipeline:
             ready_fn = getattr(self.audio_mgr, "ensure_speaker_ready", None)
             if callable(ready_fn):
                 try:
-                    ready_fn()
+                    ready_fn(force=True)
+                except TypeError:
+                    try:
+                        ready_fn()
+                    except Exception as exc:
+                        logger.debug("AudioManager ensure_speaker_ready skipped: %s", exc)
                 except Exception as exc:
                     logger.debug("AudioManager ensure_speaker_ready skipped: %s", exc)
         backend = self.backend

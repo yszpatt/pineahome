@@ -484,7 +484,7 @@ class DuplexAndSessionTests(unittest.TestCase):
             script.write_text(
                 "#!/usr/bin/env python3\n"
                 "import sys, pathlib\n"
-                "data = sys.stdin.buffer.read(9600)\n"
+                "data = sys.stdin.buffer.read(9610)\n"
                 f"pathlib.Path({str(out_bin)!r}).write_bytes(data)\n"
                 "sys.stderr.write('hwref: AX_AI_GetFrame(0, 0, &frame, 500) failed (0x80200220)\\n')\n"
                 "sys.stderr.flush()\n"
@@ -505,7 +505,12 @@ class DuplexAndSessionTests(unittest.TestCase):
                 time.sleep(0.02)
             self.assertTrue(hw.has_exited_abnormally())
             self.assertIn("AX_AI_GetFrame", hw.last_error)
-            self.assertEqual(out_bin.stat().st_size, 9600)
+            # 9600B upsampled PCM framed as two 4800B 'P' packets (5B header + 4800B each = 9610B)
+            raw_framed = out_bin.read_bytes()
+            self.assertEqual(len(raw_framed), 9610)
+            hdr = b"P" + (4800).to_bytes(4, "little")
+            self.assertEqual(raw_framed[:5], hdr)
+            self.assertEqual(raw_framed[4805:4810], hdr)
             hw.close()
 
             # DuplexAudioPipeline auto-falls back when owned HwRefCaptureBackend exits abnormally.
@@ -531,7 +536,7 @@ class DuplexAndSessionTests(unittest.TestCase):
             pipe.open()
             wake.pause.assert_called_once()
             audio_mgr.acquire_duplex.assert_called_once()
-            audio_mgr.ensure_speaker_ready.assert_called_once()
+            audio_mgr.ensure_speaker_ready.assert_called_once_with(force=True)
             deadline = time.monotonic() + 2.0
             while time.monotonic() < deadline and not pipe._backend.has_exited_abnormally():
                 time.sleep(0.02)

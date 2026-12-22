@@ -450,9 +450,9 @@ class DuplexAudioRegressionTests(unittest.TestCase):
                 root,
                 "hwref_capture.py",
                 "#!/usr/bin/env python3\n"
-                "import sys, time, pathlib\n"
+                "import struct, sys, time, pathlib\n"
                 "time.sleep(0.25)\n"
-                f"data = sys.stdin.buffer.read(4800)\n"
+                f"data = sys.stdin.buffer.read(5 + 4800)\n"
                 f"pathlib.Path({str(out)!r}).write_bytes(data)\n",
             )
             backend = HwRefCaptureBackend(script, route=3, play_rate=48000)
@@ -469,8 +469,10 @@ class DuplexAudioRegressionTests(unittest.TestCase):
                 backend.write(payload)
                 elapsed = time.monotonic() - t0
                 self.assertLess(elapsed, 0.15)
-                self.assertTrue(_wait_until(lambda: out.is_file() and out.stat().st_size == 4800, timeout=2.0))
-                self.assertEqual(out.read_bytes(), payload)
+                self.assertTrue(_wait_until(lambda: out.is_file() and out.stat().st_size == 4805, timeout=2.0))
+                raw = out.read_bytes()
+                self.assertEqual(raw[:5], b"P" + (4800).to_bytes(4, "little"))
+                self.assertEqual(raw[5:], payload)
                 # o5-hwref-capture always accepts 24kHz PCM16 on stdin and resamples internally to --play-rate.
                 dur = backend._play_until - max(before, t0)
                 self.assertAlmostEqual(dur, 4800 / float(24000 * 2), delta=0.03)

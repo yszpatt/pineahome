@@ -52,6 +52,7 @@ logger = logging.getLogger(__name__)
 DEFAULT_SYSTEM_PROMPT = (
     "你是客厅桌面智能家居中控助手 PineaHome。请优先通过工具调用控制设备或查询状态，"
     "用简洁友好的中文自然语音回复（一般不超过40字）。"
+    "控制灯光请调用 ha_control_light(entity_id, on=true/false)，不要仅口头承诺而不调用工具。"
     "门锁解锁等高风险操作需要等待用户在屏幕弹窗确认；受保护的关键供电实体严禁控制。"
 )
 DEFAULT_CONNECT_TIMEOUT_S = 6.5
@@ -243,6 +244,88 @@ def resolve_o5_ws_target(
     return ws_url, headers, label, pv
 
 
+_COMMIT_ACTION_RE = re.compile(
+    r"^(?:好的|好呀|没问题|收到|明白|行|嗯好的|嗯)[，,。！!\s]*"
+    r"(?:我)?(?:这就|马上|立刻|正在|现在|已)?(?:为您|帮你|帮您|给您|替你|替您)?"
+    r"(打开|开启|关闭|关掉|关上|调暗|调亮)\s*([^，,。！!？?\s]{1,18})"
+)
+_NEGATION_PREFIX_RE = re.compile(r"(?:不|别|不要|没|未|先不|暂不)(?:帮|给|替|为)?(?:您|你)?(?:打开|开启|关闭|关掉|关上)")
+
+
+def _parse_committed_device_action(
+    reply_text: str,
+    cfg: dict[str, Any],
+) -> tuple[str, dict[str, Any]] | None:
+    """Extract a conservative (tool_name, args) only from explicit assistant commitments.
+
+    Used only when ``MiniCPM-o-5.5`` in ``full_duplex`` mode verbally confirms a safe
+    local smart-home action (e.g. '好的，这就为您关闭沙发灯。') without emitting a
+    native ``tool_call`` event. Never triggers high-risk domains like ``lock``.
+    """
+    text = str(reply_text or "").strip()
+    if not text or _NEGATION_PREFIX_RE.search(text):
+        return None
+    m = _COMMIT_ACTION_RE.search(text)
+    if not m:
+        return None
+    verb, target = m.group(1), m.group(2).strip()
+    if not target:
+        return None
+    # Match configured scenes first
+    scenes = cfg.get("scenes") if isinstance(cfg, dict) else []
+    for sc in scenes or []:
+        if not isinstance(sc, dict):
+            continue
+        names = [str(sc.get("name", "")).strip()] + [str(a).strip() for a in (sc.get("aliases") or [])]
+        if any(n and (n in target or target in n) for n in names if n):
+            return "ha_trigger_scene", {"scene_id": str(sc.get("id", "")), "source": "voice:o5_fallback"}
+    # Match configured safe devices by longest name/alias
+    candidates: list[tuple[str, dict[str, Any]]] = []
+    for room in (cfg.get("rooms") if isinstance(cfg, dict) else []) or []:
+        if not isinstance(room, dict):
+            continue
+        for dev in room.get("devices") or []:
+            if not isinstance(dev, dict):
+                continue
+            eid = str(dev.get("entity_id", "")).strip()
+            dtype = str(dev.get("type", "")).strip().lower()
+            if not eid or dtype not in ("light", "cover", "switch"):
+                continue
+            names = [str(dev.get("name", "")).strip()] + [str(a).strip() for a in (dev.get("aliases") or [])]
+            for nm in names:
+                if nm:
+                    candidates.append((nm, dev))
+    candidates.sort(key=lambda pair: len(pair[0]), reverse=True)
+    matched: dict[str, Any] | None = None
+    norm_target = re.sub(r"\s+", "", target).lower()
+    for nm, dev in candidates:
+        norm_nm = re.sub(r"\s+", "", nm).lower()
+        if norm_nm and (norm_nm == norm_target or norm_nm in norm_target or norm_target in norm_nm):
+            matched = dev
+            break
+    if matched is None:
+        return None
+    eid = str(matched["entity_id"]).strip()
+    dtype = str(matched.get("type", "")).strip().lower()
+    is_on = verb in ("打开", "开启", "调亮", "调暗")
+    if dtype == "light":
+        args: dict[str, Any] = {"entity_id": eid, "on": is_on}
+        if verb == "调暗":
+            args["brightness_pct"] = 25
+        elif verb == "调亮":
+            args["brightness_pct"] = 100
+        return "ha_control_light", args
+    if dtype == "cover":
+        return "ha_control_cover", {"entity_id": eid, "action": "open" if is_on else "close"}
+    if dtype == "switch":
+        return "ha_call_service", {
+            "domain": "switch",
+            "service": "turn_on" if is_on else "turn_off",
+            "entity_id": eid,
+        }
+    return None
+
+
 def _default_system_prompt(cfg: dict[str, Any], store: Any = None) -> str:
     rt = _rt_cfg(cfg)
     override = str(rt.get("system_prompt", "") or "").strip()
@@ -258,6 +341,7 @@ def _default_system_prompt(cfg: dict[str, Any], store: Any = None) -> str:
                 "devices": [
                     {
                         "name": d.get("name", ""),
+                        "aliases": [str(a) for a in (d.get("aliases") or []) if str(a).strip()],
                         "entity_id": d.get("entity_id", ""),
                         "type": d.get("type", ""),
                     }
@@ -434,6 +518,8 @@ class O5RealtimeSession:
         self._privacy_was_on = False
         self._last_barge_flush = -10.0
         self._force_listen_next = False
+        self._reset_reply_on_next_text = False
+        self._turn_tool_called = False
         self._tool_tasks: set[asyncio.Task[Any]] = set()
         self._started_lock = threading.Lock()
 
@@ -484,6 +570,8 @@ class O5RealtimeSession:
             self.units_sent = 0
             self.frames_sent = 0
             self.reply_text = ""
+            self._reset_reply_on_next_text = False
+            self._turn_tool_called = False
             self.frame_log.clear()
             self.tools_executed.clear()
             self.codec = O5ProtocolCodec(
@@ -727,6 +815,8 @@ class O5RealtimeSession:
         task.add_done_callback(self._tool_tasks.discard)
 
     async def _handle_tool_call(self, ws: Any, ev: ToolCallEvent) -> None:
+        self._turn_tool_called = True
+        logger.info("o5 tool_call received: name=%s args=%s", ev.name, ev.arguments)
         try:
             res = await asyncio.wait_for(
                 asyncio.to_thread(self._execute_tool_sync, ev),
@@ -737,6 +827,7 @@ class O5RealtimeSession:
             res = {"ok": False, "error": "tool_timeout"}
         except Exception as exc:
             res = {"ok": False, "error": str(exc)}
+        logger.info("o5 tool_call result: name=%s ok=%s error=%s", ev.name, res.get("ok"), res.get("error", ""))
         self.tools_executed.append(
             {"tool_call_id": ev.tool_call_id, "name": ev.name, "arguments": ev.arguments, "result": res}
         )
@@ -855,6 +946,44 @@ class O5RealtimeSession:
             except Exception:
                 pass
 
+    async def _run_committed_fallback_async(
+        self,
+        tool_name: str,
+        args: dict[str, Any],
+        reply_snapshot: str,
+    ) -> None:
+        def _exec() -> dict[str, Any]:
+            if self.tools is None:
+                return {"ok": False, "error": "tools_unavailable"}
+            try:
+                res = self.tools.execute(tool_name, args)
+                return res if isinstance(res, dict) else {"ok": bool(res)}
+            except Exception as exc:
+                return {"ok": False, "error": str(exc)}
+
+        try:
+            res = await asyncio.wait_for(asyncio.to_thread(_exec), timeout=TOOL_CALL_TIMEOUT_S)
+        except asyncio.TimeoutError:
+            logger.warning("o5 fallback action timeout after %.1fs: %s", TOOL_CALL_TIMEOUT_S, tool_name)
+            res = {"ok": False, "error": "tool_timeout"}
+        logger.info(
+            "o5 fallback local action (no native tool_call): tool=%s args=%s ok=%s error=%s reply=%r",
+            tool_name,
+            args,
+            res.get("ok"),
+            res.get("error", ""),
+            reply_snapshot,
+        )
+        self.tools_executed.append(
+            {"tool_call_id": "o5_fallback", "name": tool_name, "arguments": args, "result": res}
+        )
+        if self._on_tool_call is not None:
+            try:
+                ev = ToolCallEvent(tool_call_id="o5_fallback", name=tool_name, arguments=args)
+                self._on_tool_call(ev, res)
+            except Exception:
+                pass
+
     async def _handle_server_message(self, ws: Any, raw: Any, ready_evt: asyncio.Event) -> None:
         ev = self.codec.parse_server_event(raw)
         if isinstance(ev, ReadyEvent):
@@ -862,6 +991,7 @@ class O5RealtimeSession:
             self.was_ready = True
             if not ready_evt.is_set():
                 ready_evt.set()
+            logger.info("o5 realtime ready: session_id=%s url=%s", self.session_id, self.ws_url)
             self._set_state("listening")
             self._note_activity()
             return
@@ -871,6 +1001,12 @@ class O5RealtimeSession:
         if isinstance(ev, QueueDoneEvent):
             return
         if isinstance(ev, TextDeltaEvent):
+            if not ev.text:
+                return
+            if self._reset_reply_on_next_text:
+                self.reply_text = ""
+                self._reset_reply_on_next_text = False
+                self._turn_tool_called = False
             self.reply_text += ev.text
             if self.store is not None:
                 try:
@@ -885,6 +1021,19 @@ class O5RealtimeSession:
             self._note_activity()
             return
         if isinstance(ev, AudioDeltaEvent):
+            if self._reset_reply_on_next_text:
+                self.reply_text = ""
+                self._reset_reply_on_next_text = False
+                if self.store is not None:
+                    try:
+                        self.store.update_voice(reply="", phase="speaking")
+                    except Exception:
+                        pass
+                if self._on_reply is not None:
+                    try:
+                        self._on_reply("")
+                    except Exception:
+                        pass
             audio = self._get_audio()
             try:
                 audio.write_pcm_24k(ev.pcm16)
@@ -899,6 +1048,19 @@ class O5RealtimeSession:
             self._note_activity()
             return
         if isinstance(ev, ListenEvent):
+            if not self._turn_tool_called and self.tools is not None and self.reply_text:
+                reply_snapshot = self.reply_text
+                parsed = _parse_committed_device_action(reply_snapshot, self.cfg)
+                if parsed is not None:
+                    self._turn_tool_called = True
+                    tool_name, args = parsed
+                    fb_task = asyncio.create_task(
+                        self._run_committed_fallback_async(tool_name, args, reply_snapshot)
+                    )
+                    self._tool_tasks.add(fb_task)
+                    fb_task.add_done_callback(self._tool_tasks.discard)
+            self._reset_reply_on_next_text = True
+            self._turn_tool_called = False
             self._set_state("listening")
             if self.store is not None:
                 try:
@@ -913,6 +1075,7 @@ class O5RealtimeSession:
             return
         if isinstance(ev, StateEvent):
             if ev.state in ("listen", "listening"):
+                self._reset_reply_on_next_text = True
                 self._set_state("listening")
                 self._note_activity()
             elif ev.state in ("speak", "speaking"):
@@ -1015,13 +1178,21 @@ class O5RealtimeSession:
             audio.flush_output()
         except Exception:
             pass
+        self.reply_text = ""
+        self._reset_reply_on_next_text = False
+        self._turn_tool_called = False
         self._set_state("listening")
         self._force_listen_next = True
         self._last_barge_flush = self._clock()
         self._note_activity()
         if self.store is not None:
             try:
-                self.store.update_voice(phase="listening")
+                self.store.update_voice(phase="listening", reply="")
+            except Exception:
+                pass
+        if self._on_reply is not None:
+            try:
+                self._on_reply("")
             except Exception:
                 pass
 
@@ -1080,11 +1251,11 @@ class O5RealtimeSession:
                 self._request_async_stop("idle_timeout")
                 return
             try:
-                await asyncio.wait_for(self._async_stop.wait(), timeout=0.02)
+                await asyncio.wait_for(self._async_stop.wait(), timeout=0.08)
             except asyncio.TimeoutError:
                 pass
             except Exception:
-                await asyncio.sleep(0.02)
+                await asyncio.sleep(0.08)
 
     async def _async_main(self) -> None:
         self._loop = asyncio.get_running_loop()
@@ -1222,9 +1393,17 @@ class O5RealtimeSession:
                             except Exception as exc:
                                 logger.debug("duplex audio open failed: %s", exc)
                         if self.store is not None and getattr(audio, "on_mic_level", None) is None:
+                            mic_state = {"ts": 0.0, "db": -999.0}
+
                             def _push_mic_db(db: float) -> None:
+                                now_m = time.monotonic()
+                                rounded = round(float(db), 1)
+                                if (now_m - mic_state["ts"]) < 0.15 and abs(rounded - mic_state["db"]) < 3.0:
+                                    return
+                                mic_state["ts"] = now_m
+                                mic_state["db"] = rounded
                                 try:
-                                    self.store.update_voice(mic_db=round(float(db), 1))
+                                    self.store.update_voice(mic_db=rounded)
                                 except Exception:
                                     pass
                             try:
@@ -1249,6 +1428,7 @@ class O5RealtimeSession:
                         done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
                         if receiver_task in done and receiver_task.exception() is not None:
                             exc = receiver_task.exception()
+                            logger.warning("o5 realtime receiver crashed: %s", exc)
                             if not self.was_ready:
                                 self._mark_failure("connection_failed", str(exc))
                             if not self.stop_reason:
@@ -1260,6 +1440,15 @@ class O5RealtimeSession:
                                 self.stop_reason = self.stop_reason or "closed"
                             else:
                                 self.stop_reason = "closed"
+                        logger.info(
+                            "o5 realtime session ended: outcome=%s stop_reason=%s units=%d frames=%d tools=%d err=%s",
+                            self.outcome,
+                            self.stop_reason,
+                            self.units_sent,
+                            self.frames_sent,
+                            len(self.tools_executed),
+                            self.last_error,
+                        )
                         for task in pending:
                             task.cancel()
                         if pending:
